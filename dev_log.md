@@ -1,184 +1,161 @@
-# Dev Log — Signal-Based Outbound System
+# Dev Log — Signal-Based Outbound System (`indeed_pars`)
 
-> Проект: Signal-Based Outbound для B2B-продаж
-> Модули: 1. Signal Ingestor · 2. LLM Brain · 3. TBD · 4. TBD
-> Дата начала: 2026-07-19
-
----
-
-## 1. Архитектурные решения — Signal Ingestor (Модуль 1)
-
-### 1.1 Общий подход (v3 — ScraperAPI)
-
-> **BREAKING CHANGE (2026-07-19):** Отказ от прямого парсинга через `curl_cffi`.
-> Переход на коммерческий прокси-сервис **ScraperAPI** для стабильного обхода
-> защит Indeed (Cloudflare, fingerprinting, captcha).
-
-Signal Ingestor — это CLI-скрипт, который:
-1. Читает список ключевых слов из конфигурации.
-2. Формирует целевой URL `https://www.indeed.com/jobs?q={query}&sort=date`.
-3. Маршрутизирует запрос через **ScraperAPI** (`http://api.scraperapi.com/`).
-4. ScraperAPI берёт на себя: ротацию IP, обход Cloudflare, JS-рендеринг.
-5. Полученный HTML парсится через **BeautifulSoup4**.
-6. Для каждой карточки загружается полное описание вакансии (также через ScraperAPI).
-7. Уникальные записи сохраняются в SQLite базу с `status='new'`.
-
-### 1.2 Почему ScraperAPI
-
-| Критерий                  | curl_cffi (v2)            | ScraperAPI (v3)                |
-|---------------------------|---------------------------|-------------------------------|
-| Ротация IP                | Нет (наш IP)              | Автоматическая                |
-| Обход Cloudflare          | Частичный (TLS fingerprint)| Полный (включая JS-challenge)|
-| Стабильность              | Блокировка через 10–50 запросов | Высокая                 |
-| Стоимость                 | Бесплатно                 | Платный (кредиты API)         |
-| JS-рендеринг              | Нет                       | `render=true`                 |
-
-**Вывод:** ScraperAPI — более надёжный подход для production-системы.
-
-### 1.3 Экономия кредитов и надёжность
-
-> ⚠️ Запросы с `render=true` + `premium=true` стоят **10–25x** дороже обычных.
-
-| Мера                               | Реализация                                         |
-|-------------------------------------|-----------------------------------------------------|
-| Дедупликация перед запросом         | Проверяем `job_id` в БД до загрузки описания        |
-| Ранний выход из пагинации           | Если страница не содержит карточек — стоп           |
-| Настраиваемая задержка              | `BATCH_DELAY` (сек) между запросами                 |
-| Ограничение пагинации              | `MAX_PAGES` — жёсткий лимит страниц на запрос       |
-| Таймаут                            | `REQUEST_TIMEOUT=65` сек                              |
-| Retry-механизм                     | До 3 попыток при 500/502/503/Timeout, пауза 5 сек  |
-
-### 1.4 Обработка ошибок ScraperAPI (v3.1)
-
-| HTTP-статус / сценарий | Значение                           | Действие                                |
-|--------------------------|------------------------------------|-----------------------------------------|
-| 200                      | Успех                              | Парсим HTML                              |
-| 200 + короткий контент | Капча / изменение вёрстки      | `WARNING`, пропуск страницы            |
-| 403                      | Кредиты исчерпаны               | `CRITICAL`, `sys.exit(1)`               |
-| 429                      | Rate limit                         | `CRITICAL`, `sys.exit(1)`               |
-| 500 / 502 / 503          | Серверная ошибка ScraperAPI       | Retry до 3х раз с паузой 5 сек          |
-| Timeout                  | ScraperAPI не успел за 65 сек   | Retry до 3х раз с паузой 5 сек          |
-| Все retry исчерпаны    | —                                  | `ERROR`, пропуск (не останавливаем скрипт) |
-
-### 1.5 Логика парсинга Indeed (без изменений от v2)
-
-1. **Карточки:** Элементы с атрибутом `data-jk` (job_id) — основной якорь.
-2. **Название:** `<a>` / `<span>` с классами `jobTitle` / `jcs-JobTitle`.
-3. **Компания:** `data-testid="company-name"` или класс с `company`.
-4. **Пропуск:** Карточки без компании или без названия отбрасываются.
-5. **Описание:** Загрузка `/viewjob?jk={job_id}` → `#jobDescriptionText`.
+> **Проект:** Автоматизированный B2B-конвейер лидогенерации и квалификации через Indeed, ScraperAPI и OpenAI  
+> **Текущая версия:** v3.4 (Decoupled State Machine Pipeline)  
+> **Дата обновления:** 2026-07-20  
 
 ---
 
-## 2. Архитектурные решения — LLM Brain (Модуль 2)
+## 1. Архитектура и эволюция сбора данных (`signal_ingestor.py`)
 
-### 2.1 Общий подход
+### 1.1 Переход на ScraperAPI и VJK Trick (v3.0 — v3.2)
+- **ScraperAPI Premium:** Отказ от `curl_cffi` в пользу коммерческого прокси-роутера `http://api.scraperapi.com/` (`premium=true`, `country_code=us`, `render=true`).
+- **VJK Trick (v3.2):** Прямые запросы к `/viewjob` блокируются Cloudflare с ошибкой HTTP 500. Для обхода используется параметр `&vjk={job_id}` на странице поисковой выдачи (`/jobs?q=...&vjk={job_id}`). Indeed динамически раскрывает описание в правой панели с помощью клиентского JS (`render_js=True`).
 
-LLM Brain — CLI-скрипт, который:
-1. Подключается к `leads.db` и выбирает все записи из `jobs`, где `status = 'new'`.
-2. Для каждой записи отправляет описание вакансии в **OpenAI API** (модель `gpt-4o-mini`).
-3. Просит LLM найти **рутинную операционную боль** и написать **icebreaker** (≤15 слов).
-4. Валидирует JSON-ответ через **Pydantic** модель.
-5. Сохраняет результат в таблицу `enriched_leads`, обновляет `jobs.status` на `'processed'`.
-6. При ошибке — ставит `jobs.status = 'error'`.
+### 1.2 Two-Stage Decoupled Scraping (v3.3)
+Чтобы экономить дорогостоящие кредиты ScraperAPI (`render=true` + `premium=true`), сбор данных разделен на две независимые фазы с управлением через SQLite State Machine:
 
-### 2.2 Почему `openai` v1.0+ и Structured Output
+1. **Фаза 1 (`--phase1` / `ingest_cards_only`):**
+   - Быстрый сбор базовых карточек (ID, название, работодатель) со страниц выдачи.
+   - **Anti-Enterprise Regex Blacklist:** Мгновенная локальная фильтрация госструктур, больниц, B2C и корпораций-гигантов:
+     ```regex
+     (hospital|health|medical|clinic|gov|government|university|college|school|spacex|amazon|google|microsoft|meta|apple|netflix|boeing|lockheed|deloitte|accenture|pwc|kpmg|ey|police|county|state of)
+     ```
+   - Записи, совпавшие с блеклистом, получают статус `junk_b2c`. Прошедшие проверку — статус `card_fetched`.
+   - **НЕ** скачиваются полные описания.
 
-- `openai>=1.0` — типизированный клиент `OpenAI()`, поддержка `response_format`.
-- `response_format={"type": "json_object"}` — гарантированный JSON.
-- **Pydantic** — стандарт валидации в Python-экосистеме.
+2. **Фаза 2 (`--phase2` / `fetch_descriptions_for_approved`):**
+   - Выбираются только вакансии со статусом `card_approved` (после AI-фильтрации на Фазе 1.5).
+   - Для каждого одобренного лида загружается HTML-описание через VJK Trick.
+   - Статус обновляется на `desc_fetched`.
 
-### 2.3 Обработка Rate Limits
-
-**Exponential backoff с jitter**: до 5 попыток, `base_delay * 2^attempt + jitter`.
-
----
-
-## 3. Структура базы данных SQLite
-
-### Таблица `jobs`
-
-| Колонка          | Тип      | Ограничения                  | Описание                              |
-|------------------|----------|-------------------------------|---------------------------------------|
-| `id`             | INTEGER  | PRIMARY KEY, AUTOINCREMENT    | Внутренний ID записи                  |
-| `job_id`         | TEXT     | UNIQUE, NOT NULL              | Уникальный ID вакансии (Indeed `data-jk`) |
-| `employer_name`  | TEXT     | NOT NULL                      | Название компании-работодателя        |
-| `job_title`      | TEXT     | NOT NULL                      | Заголовок вакансии                    |
-| `description`    | TEXT     |                               | Полный текст описания вакансии        |
-| `job_apply_link` | TEXT     |                               | Прямая ссылка на вакансию             |
-| `query`          | TEXT     |                               | Ключевое слово, по которому найдена   |
-| `date_posted`    | TEXT     |                               | Дата публикации                       |
-| `status`         | TEXT     | NOT NULL, DEFAULT `'new'`     | Статус: `new` / `processed` / `error` |
-| `ingested_at`    | TEXT     | DEFAULT CURRENT_TIMESTAMP     | Дата и время загрузки                 |
-
-### Таблица `enriched_leads`
-
-| Колонка          | Тип      | Ограничения                  | Описание                                     |
-|------------------|----------|-------------------------------|----------------------------------------------|
-| `id`             | INTEGER  | PRIMARY KEY, AUTOINCREMENT    | Внутренний ID                                |
-| `job_id`         | TEXT     | UNIQUE, NOT NULL, FK → jobs   | Связь с `jobs`                               |
-| `company_name`   | TEXT     |                               | Компания (из LLM, может быть NULL)           |
-| `pain_point`     | TEXT     | NOT NULL                      | Боль / рутина                                |
-| `icebreaker`     | TEXT     | NOT NULL                      | Первое предложение cold email (≤15 слов)     |
-| `enriched_at`    | TEXT     | DEFAULT CURRENT_TIMESTAMP     | Дата обогащения                              |
+### 1.3 Потоковая запись и безопасность при Ctrl+C
+- Записи вставляются и обновляются в БД в потоковом режиме (`streaming inserts`) с мгновенным вызовом `conn.commit()` после каждой строки.
+- Циклы обернуты в `try...except KeyboardInterrupt`, что гарантирует сохранение прогресса и безопасное закрытие соединения при прерывании пользователем.
 
 ---
 
-## 4. Конфигурация
+## 2. Интеллектуальное ядро и квалификация (`llm_processor.py`)
 
-### Файл `.env`
+### 2.1 Dual-Mode AI Engine (v3.4)
+Модуль `llm_processor.py` (заменивший старый `llm_brain.py`) работает в двух CLI-режимах с использованием модели `gpt-4o-mini` и строгих Pydantic-контрактов (`response_format={"type": "json_object"}`):
+
+#### Phase 1.5 (`--filter` — Квалификация карточек)
+- **Входной статус:** `status = 'card_fetched'`
+- **Pydantic модель:** `CardEvaluation(is_approved: bool, reasoning: str)`
+- **Задача:** Оценка компании и должности. Если это SMB или технологичная компания, нанимающая на задачи работы с данными/автоматизацией — лид одобряется (`card_approved`). Если это кадровое агентство, низкоквалифицированный труд или гигант — отклоняется (`card_rejected`).
+
+#### Phase 3 (`--extract` — Извлечение болей и генерация Icebreaker)
+- **Входной статус:** `status = 'desc_fetched'`
+- **Pydantic модель:** `ExtractedLead(pain_point: str, icebreaker: str)`
+- **Задача:** Анализ полного текста вакансии, выявление конкретной операционной боли (ручной ввод, legacy-системы, сверки) и создание неформального 1-строчного айсбрекера на английском (до 15 слов, без банальных приветствий) для холодного письма.
+- **Выходной статус:** `status = 'processed'` (при сбоях API/валидации — `status = 'llm_error'`).
+
+### 2.2 Устойчивость к Rate Limit
+Реализован механизм экспоненциальной задержки с повторными попытками: `2^attempt` секунд при получении ошибки `RateLimitError` (до 3 попыток).
+
+---
+
+## 3. Жизненный цикл лида (State Machine в SQLite)
+
+В базе данных `leads.db` (таблица `jobs`) состояние лида управляется конечным автоматом:
 
 ```
-SCRAPER_API_KEY=your_scraperapi_key_here
-OPENAI_API_KEY=your_openai_api_key_here
+[Поиск Indeed]
+       │
+       ▼ (signal_ingestor.py --phase1)
+   [Regex Blacklist] ──(Совпадение)──► status = 'junk_b2c' (Отклонено)
+       │
+       ▼ (Пройден)
+status = 'card_fetched'
+       │
+       ▼ (llm_processor.py --filter)
+  [CardEvaluation] ──(is_approved = False)──► status = 'card_rejected' (Отклонено)
+       │
+       ▼ (is_approved = True)
+status = 'card_approved'
+       │
+       ▼ (signal_ingestor.py --phase2 - VJK Trick)
+status = 'desc_fetched'
+       │
+       ▼ (llm_processor.py --extract)
+status = 'processed' (Колонки pain_point и icebreaker заполнены!)
+       │
+       └─(При ошибке API/LLM)──► status = 'llm_error'
 ```
 
-### Настраиваемые константы в `signal_ingestor.py`
+### Схема таблицы `jobs` (с миграциями `ALTER TABLE`)
 
+| Колонка          | Тип      | Описание                                      |
+|------------------|----------|-----------------------------------------------|
+| `id`             | INTEGER  | PRIMARY KEY AUTOINCREMENT                     |
+| `job_id`         | TEXT     | UNIQUE NOT NULL (атрибут Indeed `data-jk`)    |
+| `employer_name`  | TEXT     | NOT NULL — Название работодателя              |
+| `job_title`      | TEXT     | NOT NULL — Название должности                 |
+| `description`    | TEXT     | Полный текст (заполняется только на Фазе 2)   |
+| `job_apply_link` | TEXT     | Ссылка на вакансию                            |
+| `query`          | TEXT     | Поисковый запрос                              |
+| `date_posted`    | TEXT     | Дата публикации                               |
+| `status`         | TEXT     | Текущее состояние в State Machine             |
+| `ingested_at`    | TEXT     | Дата и время создания записи                  |
+| `company_name`   | TEXT     | Добавлено миграцией AI-модуля                 |
+| `pain_point`     | TEXT     | Выявленная боль (1 предложение)               |
+| `icebreaker`     | TEXT     | Персонализированный B2B-хук (до 15 слов)      |
+
+---
+
+## 4. Конфигурация (`.env` и параметры)
+
+Файл `.env`:
+```env
+SCRAPER_API_KEY=ваш_ключ_scraperapi
+OPENAI_API_KEY=ваш_ключ_openai
+```
+
+Ключевые константы (`signal_ingestor.py`):
 ```python
-MAX_PAGES = 3           # макс. страниц пагинации
-BATCH_DELAY = 3.0       # пауза (сек) между запросами
-REQUEST_TIMEOUT = 65    # таймаут (сек), увеличен для premium+render
-RENDER = True           # JS-рендеринг
-PREMIUM = True          # Резидентные прокси (обязательно для Indeed)
-COUNTRY_CODE = "us"     # Локализация Indeed
+MAX_PAGES = 3           # Макс. страниц пагинации на запрос
+BATCH_DELAY = 3.0       # Задержка между запросами
+REQUEST_TIMEOUT = 65    # Таймаут для JS-рендеринга через ScraperAPI
 MAX_RETRIES = 3         # Попыток при 500/502/503/Timeout
-RETRY_DELAY = 5.0       # Пауза (сек) между повторами
+RETRY_DELAY = 5.0       # Пауза между повторами
 ```
 
 ---
 
-## 5. Инструкции по запуску
+## 5. Полный регламент запуска пайплайна
 
-### 5.1 Установка зависимостей
-
+### Шаг 1: Быстрый сбор карточек (Фаза 1)
+Сбор поверхностных данных со страниц поиска, отсеивание B2C и гигантов:
 ```bash
-pip install -r requirements.txt
+python signal_ingestor.py --phase1
 ```
 
-### 5.2 Настройка ключей
-
-1. Зарегистрируйтесь на [ScraperAPI](https://www.scraperapi.com/) и [OpenAI](https://platform.openai.com/).
-2. Создайте `.env`:
-
+### Шаг 2: AI-квалификация (Фаза 1.5)
+Проверка собранных карточек через Pydantic `CardEvaluation`, отбор целевых B2B-клиентов:
 ```bash
-cp .env.example .env
-# Вставьте SCRAPER_API_KEY и OPENAI_API_KEY
+python llm_processor.py --filter
 ```
 
-### 5.3 Запуск
-
+### Шаг 3: Загрузка описаний (Фаза 2)
+Скачивание тяжелых HTML-описаний через VJK Trick **только** для `card_approved`:
 ```bash
-python signal_ingestor.py --test-junk  # Тестовый прогон: проверка валидации на мусоре (без траты кредитов)
-python signal_ingestor.py              # Боевой сбор вакансий через ScraperAPI
-python llm_brain.py                    # Обогащение через LLM
+python signal_ingestor.py --phase2
 ```
 
-### 5.4 Проверка
-
+### Шаг 4: Генерация B2B-хуков (Фаза 3)
+Извлечение операционных болей и создание персонализированных айсбрекеров:
 ```bash
-sqlite3 leads.db "SELECT employer_name, job_title, status FROM jobs LIMIT 10;"
-sqlite3 leads.db "SELECT company_name, pain_point, icebreaker FROM enriched_leads LIMIT 5;"
+python llm_processor.py --extract
+```
+
+### Инспекция и проверка результатов
+```bash
+# Проверка статистики по статусам
+sqlite3 leads.db "SELECT status, COUNT(*) FROM jobs GROUP BY status;"
+
+# Проверка готовых лидов для аутрича
+sqlite3 leads.db "SELECT employer_name, job_title, pain_point, icebreaker FROM jobs WHERE status = 'processed' LIMIT 5;"
 ```
 
 ---
@@ -193,3 +170,7 @@ sqlite3 leads.db "SELECT company_name, pain_point, icebreaker FROM enriched_lead
 | 2026-07-19 | **v2: BREAKING** — Отказ от JSearch API. Прямой парсинг Indeed через `curl_cffi` + BeautifulSoup. |
 | 2026-07-19 | **v3: BREAKING** — Отказ от `curl_cffi`. Переход на **ScraperAPI** (`requests` + `render=true`). |
 | 2026-07-19 | **v3.1** — Добавлены `premium=true`, `country_code=us`. Retry-механизм (3 попытки при 500/502/503/Timeout с паузой 5 сек). Таймаут увеличен до 65 сек. Детект пустого контента как WARNING. |
+| 2026-07-20 | **v3.2: VJK Trick** — Реализован обход блокировок Cloudflare и ошибок HTTP 500 при загрузке описаний. Запросы переведены с `/viewjob` на поисковую выдачу с параметром `&vjk={job_id}` и возвращен параметр `render_js=True`. |
+| 2026-07-20 | **v3.2.1: Selectors Optimization & VJK Verification** — Подтверждена успешная работа VJK Trick (обход HTTP 500 от Cloudflare и стабильная загрузка описаний). Расширено покрытие CSS-селекторов для названий компаний (`[data-testid="company-name"]`, `.companyName`, `[class*="company"]`, `a[class*="company"]`) и описаний (`.jobsearch-JobComponent-description`, `.jobsearch-BodyContainer`, `[class*="jobsearch-jobDescriptionText"]`). |
+| 2026-07-20 | **v3.3: Two-Stage Decoupled Pipeline & State Machine** — Разделение сбора данных на `--phase1` (`ingest_cards_only`) и `--phase2` (`fetch_descriptions_for_approved`) для асинхронной интеграции с внешними AI-скриптами через SQLite. Внедрён Anti-Enterprise Regex фильтр (`hospital`, `health`, `gov`, `spacex`, `amazon`, `school`, `university`, `police`, `county`, `state of`), отклоняющий B2C/госструктуры со статусом `junk_b2c` (валидные получают `card_fetched`, одобренные LLM `card_approved` → `desc_fetched`). Реализована потоковая запись (streaming inserts) с безопасным завершением по Ctrl+C (`try...except KeyboardInterrupt`). |
+| 2026-07-20 | **v3.4: Dual-Mode AI Engine (`llm_processor.py`)** — Рефакторинг AI-модуля для работы в двух режимах через CLI-флаги (State Machine): `--filter` (Phase 1.5: Pydantic-валидация `CardEvaluation`, перевод `card_fetched` → `card_approved` / `card_rejected` для экономии ScraperAPI-кредитов) и `--extract` (Phase 3: извлечение болей и генерация 1-строчных B2B-айсбрекеров через `ExtractedLead`, перевод `desc_fetched` → `processed`). Сохранена потоковая SQLite-запись с экспоненциальной задержкой при Rate Limits. |

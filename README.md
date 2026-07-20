@@ -1,47 +1,85 @@
 # Indeed B2B Lead Parsing & AI Enrichment Pipeline (`indeed_pars`)
 
-Автоматизированный конвейер для сбора вакансий с **Indeed** через **ScraperAPI** (с поддержкой резидентных прокси и JS-рендеринга), сохранения лидов в SQLite и их последующего интеллектуального анализа с помощью **OpenAI LLM** (Pydantic Structured Outputs) для генерации персонализированных B2B-хуков.
+![Version](https://img.shields.io/badge/version-v3.4_Decoupled-blue.svg)
+![Python](https://img.shields.io/badge/python-3.10%2B-green.svg)
+![ScraperAPI](https://img.shields.io/badge/ScraperAPI-Premium_Residential-orange.svg)
+![OpenAI](https://img.shields.io/badge/OpenAI-gpt--4o--mini_Structured-purple.svg)
+
+**`indeed_pars`** — это высокопроизводительный, экономичный и отказоустойчивый B2B-конвейер для автоматизированного сбора вакансий с **Indeed.com** и их интеллектуальной квалификации/обогащения с помощью **OpenAI LLM**.
+
+Система построена на архитектуре **Decoupled State Machine Pipeline** с асинхронным взаимодействием модулей через базу данных **SQLite** (`leads.db`). Это позволяет в десятки раз снизить расход API-кредитов парсера и токенов LLM за счет двухэтапной фильтрации перед загрузкой тяжелых HTML-страниц.
 
 ---
 
-## 🏗 Архитектура системы
+## 🏗 Архитектура и State Machine Pipeline
 
-Система разделена на независимые модули по принципу Pipeline:
+Конвейер разделен на два независимых модуля (`signal_ingestor.py` и `llm_processor.py`), которые общаются между собой исключительно через смену статусов в таблице `jobs`:
 
 ```
-[Indeed.com] 
-    │
-    ▼ (ScraperAPI Premium Proxy + JS Render)
-[Module 1: signal_ingestor.py] ──(Deduplication)──► [SQLite: leads.db (jobs)]
-                                                            │
-                                                            ▼
-[Module 2: llm_brain.py] ◄──(OpenAI Structured JSON)────────┘
-    │
-    ▼
-[SQLite: leads.db (enriched_leads)] ──► [Готовые B2B хуки и квалифицированные лиды]
+======================================================================================
+                                ПОИСКОВАЯ ВЫДАЧА INDEED
+======================================================================================
+                                          │
+                                          ▼ (signal_ingestor.py --phase1)
+                           [Быстрый сбор базовых карточек]
+                                          │
+                                          ▼
+                      Локальный Anti-Enterprise Regex Filter
+                      (hospital, health, gov, spacex, amazon...)
+                                          │
+                         ┌────────────────┴────────────────┐
+                         │ Совпадение                      │ Пройден
+                         ▼                                 ▼
+               status = 'junk_b2c'               status = 'card_fetched'
+                 (Отклонено локально)                      │
+                                                           ▼ (llm_processor.py --filter)
+                                                  [AI Card Qualification]
+                                                  (Pydantic: CardEvaluation)
+                                                           │
+                                          ┌────────────────┴────────────────┐
+                                          │ is_approved = False             │ is_approved = True
+                                          ▼                                 ▼
+                                status = 'card_rejected'          status = 'card_approved'
+                                  (Отклонено LLM)                           │
+                                                                            ▼ (signal_ingestor.py --phase2)
+                                                                 [Загрузка описаний: VJK Trick]
+                                                                 (&vjk={job_id} + render_js=True)
+                                                                            │
+                                                                            ▼
+                                                                  status = 'desc_fetched'
+                                                                            │
+                                                                            ▼ (llm_processor.py --extract)
+                                                                 [AI Pain & Hook Extraction]
+                                                                 (Pydantic: ExtractedLead)
+                                                                            │
+                                                          ┌─────────────────┴─────────────────┐
+                                                          │ Успешно                           │ Сбой API/JSON
+                                                          ▼                                   ▼
+                                                status = 'processed'                status = 'llm_error'
+                                          (Колонки pain_point и icebreaker
+                                            заполнены и готовы для аутрича!)
+======================================================================================
 ```
 
-### Модуль 1: Парсинг и инжест (`signal_ingestor.py`)
-- **Маршрутизация через ScraperAPI:** Использование эндпоинта `http://api.scraperapi.com/` с обязательными параметрами:
-  - `premium='true'` — использование резидентных прокси (Residential Proxies) для обхода жёстких антибот-систем Indeed.
-  - `country_code='us'` — американская локализация выдачи.
-  - `render='true'` — выполнение JavaScript для полной отрисовки динамических элементов страницы.
-- **Отказоустойчивость и Retries:** Автоматический механизм повторных попыток (до 3 раз) при сетевых сбоях, таймаутах (`65 сек`) и ошибках прокси (`500, 502, 503`).
-- **Чистый парсинг (Pure Parsing):** Максимальный сбор всех элементов выдачи по атрибутам `data-jk`, классам `.card`, `jcs-JobTitle`. В случае отсутствия ID в HTML автоматически генерируется стабильный синтетический хэш (`raw_id_...`).
-- **Дедупликация:** Сохранение в SQLite (`leads.db`) с гарантией отсутствия дубликатов по полю `job_id` (`UNIQUE`).
-- **Режимы инспекции:**
-  - `--test-junk`: Проверка извлечения данных на тестовых/мусорных карточках без записи в БД.
-  - `--dry-run` / `--inspect`: Боевой парсинг живых страниц Indeed без сохранения в базу данных.
+---
 
-### Модуль 2: Интеллектуальный анализ (`llm_brain.py`)
-- **Квалификация лидов:** Обработка новых записей из таблицы `jobs` с помощью модели `gpt-4o-mini`.
-- **Строгая типизация (Pydantic):** Возврат гарантированно валидного JSON со следующей структурой:
-  - `is_relevant`: Подходит ли вакансия для продажи услуг автоматизации/разработки.
-  - `pain_point`: Выявленная операционная боль или рутинное узкое место компании.
-  - `system_mentioned`: Упомянутая устаревшая или целевая система (например, *AS400, Excel, SAP, Legacy*).
-  - `company_size_estimate`: Оценка масштаба компании по тексту вакансии.
-  - `hook_for_email`: Персонализированное первое предложение (hook) для холодного письма.
-- **Управление статусами:** После успешной обработки статус вакансии меняется с `new` на `enriched` (или `error` / `skipped`).
+## ⚙️ Особенности модулей
+
+### 1. Сборщик вакансий (`signal_ingestor.py`)
+- **Маршрутизация через ScraperAPI Premium:** Ротация IP и обход Cloudflare с резидентными прокси США (`premium=true`, `country_code=us`, `render=true`).
+- **VJK Trick (`v3.2`):** Прямые запросы к `/viewjob` блокируются Cloudflare (HTTP 500). Скрипт запрашивает поисковую выдачу с параметром `&vjk={job_id}`, заставляя Indeed раскрыть панель описания на клиенте (`render_js=True`).
+- **Two-Stage Ingestion (`v3.3`):** 
+  - **Phase 1 (`--phase1`):** Сбор только легких карточек без траты кредитов на описание. Встроенный **Anti-Enterprise Regex** мгновенно отсекает B2C, госорганы, больницы, полицию и корпорации (`spacex`, `amazon`, `google`, `state of` и др.) со статусом `junk_b2c`.
+  - **Phase 2 (`--phase2`):** Скачивание описаний **только** для лидов, одобренных LLM (`card_approved`).
+- **Потоковая запись и Ctrl+C Safety:** Мгновенный `conn.commit()` после каждой строки. Оборачивание циклов в `try...except KeyboardInterrupt` гарантирует сохранение прогресса при прерывании.
+- **Инспекция без записи:** Поддержка флагов `--test-junk` (инспекция тестового HTML с мусором) и `--dry-run` / `--inspect` (боевой парсинг без записи в БД).
+
+### 2. LLM-движок квалификации (`llm_processor.py`)
+- **Dual-Mode Engine (`v3.4`):** Два режима работы через CLI-флаги `--filter` и `--extract`.
+- **Строгая типизация (Pydantic + JSON Mode):** Полная гарантия структуры ответа OpenAI (`gpt-4o-mini`).
+- **Phase 1.5 (`--filter`):** Оценивает компанию и должность. Одобряет целевые SMB/технологичные компании и отклоняет кадровые агентства или нецелевой наём.
+- **Phase 3 (`--extract`):** Выявляет конкретную операционную боль (ручные сверки, ввод данных, legacy-системы) и формулирует **Icebreaker** — неформальное, персонализированное 1-строчное предложение для холодного письма на английском (до 15 слов, без банальных приветствий).
+- **Автоматические миграции и Backoff:** Сам добавляет нужные колонки в БД (`ALTER TABLE`) и обрабатывает лимиты OpenAI (`RateLimitError`) экспоненциальной задержкой.
 
 ---
 
@@ -71,61 +109,82 @@
    ```
    Файл `.env`:
    ```env
-   SCRAPERAPI_KEY=ваш_ключ_scraperapi
+   SCRAPER_API_KEY=ваш_ключ_scraperapi
    OPENAI_API_KEY=ваш_ключ_openai
    ```
 
 ---
 
-## 🛠 Использование
+## 🛠 Регламент запуска (Пошаговый конвейер)
 
-### 1. Парсинг вакансий (Модуль 1)
+Для достижения максимальной экономии кредитов и токенов запускайте модули строго по фазам:
 
-**Стандартный боевой запуск (с сохранением в базу):**
+### Шаг 1: Быстрый сбор базовых карточек
+Сканирует поисковую выдачу по ключевым словам. Локальный Regex мгновенно отсекает гигантов и B2C (`junk_b2c`), а валидные лиды получают статус `card_fetched`:
 ```bash
-python signal_ingestor.py
+python signal_ingestor.py --phase1
 ```
 
-**Режим инспекции живого парсинга (без записи в БД):**
+### Шаг 2: AI-фильтрация карточек (Phase 1.5)
+LLM анализирует название компании и должности. Одобряет целевые B2B-компании (`card_approved`) и отклоняет агентства/мусор (`card_rejected`):
 ```bash
-python signal_ingestor.py --dry-run
-# или
-python signal_ingestor.py --inspect
+python llm_processor.py --filter
 ```
 
-**Тестовый прогон на искусственных данных (без траты API-кредитов):**
+### Шаг 3: Загрузка HTML-описаний через VJK Trick (Phase 2)
+Скачивает тяжелые описания со ScraperAPI (`render=True`) **только** для одобренных лидов (`card_approved`). Статус меняется на `desc_fetched`:
 ```bash
+python signal_ingestor.py --phase2
+```
+
+### Шаг 4: Извлечение болей и генерация Icebreaker (Phase 3)
+LLM читает текст описания, находит операционную боль и пишет 1-строчный B2B-хук для холодного письма. Статус становится `processed`:
+```bash
+python llm_processor.py --extract
+```
+
+---
+
+## 🔬 Дополнительные режимы запуска
+
+```bash
+# Тестовая инспекция парсера на мусорных карточках (без траты кредитов и записи в БД)
 python signal_ingestor.py --test-junk
-```
 
-### 2. Интеллектуальное обогащение (Модуль 2)
-
-После того как вакансии собраны в `leads.db`, запустите LLM-анализ:
-```bash
-python llm_brain.py
+# Боевая проверка парсинга выдачи Indeed (без записи в БД)
+python signal_ingestor.py --dry-run
 ```
 
 ---
 
 ## 💾 Структура базы данных (`leads.db`)
 
-База данных SQLite создаётся автоматически в корне проекта при первом запуске.
+База данных SQLite (`leads.db`) создаётся и мигрирует автоматически. Главная таблица — `jobs`:
 
-- **Таблица `jobs` (Сырые вакансии):**
-  - `job_id` (`TEXT PRIMARY KEY`)
-  - `employer_name`, `job_title`, `description`, `job_apply_link`, `query`, `date_posted`
-  - `status` (`new`, `enriched`, `skipped`, `error`)
+| Колонка          | Тип      | Ограничения                  | Описание                                           |
+|------------------|----------|-------------------------------|----------------------------------------------------|
+| `id`             | INTEGER  | PRIMARY KEY AUTOINCREMENT     | Внутренний ID записи                               |
+| `job_id`         | TEXT     | UNIQUE, NOT NULL              | Уникальный ID вакансии Indeed (`data-jk`)          |
+| `employer_name`  | TEXT     | NOT NULL                      | Название компании-работодателя                     |
+| `job_title`      | TEXT     | NOT NULL                      | Название должности                                 |
+| `description`    | TEXT     |                               | Текст описания (заполняется на Фазе 2)             |
+| `job_apply_link` | TEXT     |                               | Прямая ссылка на вакансию (`/viewjob?jk=...`)      |
+| `query`          | TEXT     |                               | Поисковый запрос, по которому найдена              |
+| `date_posted`    | TEXT     |                               | Дата публикации                                    |
+| `status`         | TEXT     | NOT NULL                      | Статус в State Machine                             |
+| `ingested_at`    | TEXT     | DEFAULT CURRENT_TIMESTAMP     | Дата и время загрузки                              |
+| `company_name`   | TEXT     |                               | Название компании (уточненное LLM)                 |
+| `pain_point`     | TEXT     |                               | Извлеченная операционная боль (1 предложение)      |
+| `icebreaker`     | TEXT     |                               | Готовый 1-строчный хук для cold email (≤15 слов)   |
 
-- **Таблица `enriched_leads` (Готовые B2B данные):**
-  - `id` (`INTEGER PRIMARY KEY AUTOINCREMENT`)
-  - `job_id` (`TEXT UNIQUE FOREIGN KEY`)
-  - `is_relevant`, `pain_point`, `system_mentioned`, `company_size_estimate`, `hook_for_email`
-  - `raw_llm_json`, `created_at`
+### Быстрая проверка результатов через терминал:
 
-### Проверка содержимого БД через консоль:
 ```bash
-sqlite3 leads.db "SELECT job_id, employer_name, status FROM jobs;"
-sqlite3 leads.db "SELECT job_id, hook_for_email FROM enriched_leads WHERE is_relevant = 1;"
+# Сводка по статусам в пайплайне
+sqlite3 leads.db "SELECT status, COUNT(*) FROM jobs GROUP BY status;"
+
+# Просмотр готовых лидов и их айсбрекеров
+sqlite3 leads.db "SELECT employer_name, job_title, pain_point, icebreaker FROM jobs WHERE status = 'processed' LIMIT 5;"
 ```
 
 ---
@@ -134,11 +193,14 @@ sqlite3 leads.db "SELECT job_id, hook_for_email FROM enriched_leads WHERE is_rel
 
 ```
 indeed_pars/
-├── signal_ingestor.py   # Модуль 1: Сборщик вакансий через ScraperAPI
-├── llm_brain.py         # Модуль 2: LLM-анализатор и генератор B2B-хуков
-├── dev_log.md           # Журнал архитектурных решений и документация разработки
-├── requirements.txt     # Список зависимостей Python
-├── .env.example         # Шаблон переменных окружения
-├── .gitignore           # Исключения Git (.env, leads.db, pycache)
+├── signal_ingestor.py   # Сборщик вакансий (ScraperAPI + VJK Trick + Two-Stage State Machine)
+├── llm_processor.py     # Dual-Mode AI Engine (OpenAI gpt-4o-mini + Pydantic: --filter / --extract)
+├── dev_log.md           # Журнал архитектурных решений, эволюция версий и полный changelog
+├── requirements.txt     # Список зависимостей Python (requests, bs4, openai, pydantic, python-dotenv)
+├── .env.example         # Шаблон конфигурации переменных окружения
+├── .gitignore           # Исключения Git (.env, leads.db, venv, pycache)
 └── README.md            # Документация проекта
 ```
+
+---
+*Документация актуализирована для версии **v3.4 (Decoupled State Machine Pipeline)***. Подробная история всех архитектурных решений доступна в [dev_log.md](file:///home/kittme/Projects/indeed_tests/dev_log.md).
