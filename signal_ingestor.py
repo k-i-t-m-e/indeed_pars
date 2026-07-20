@@ -80,17 +80,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True, slots=True)
-class JobRecord:
-    """Одна вакансия, приведённая к внутреннему формату."""
 
-    job_id: str
-    employer_name: str
-    job_title: str
-    description: str
-    job_apply_link: str
-    query: str
-    date_posted: str
 
 
 # ---------------------------------------------------------------------------
@@ -155,40 +145,7 @@ def job_exists(conn: sqlite3.Connection, job_id: str) -> bool:
     return row is not None
 
 
-def save_jobs(conn: sqlite3.Connection, jobs: list[JobRecord]) -> int:
-    """
-    Сохраняет список вакансий в базу, пропуская дубликаты.
 
-    Returns:
-        Количество реально вставленных (новых) записей.
-    """
-    inserted = 0
-    for job in jobs:
-        try:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO jobs
-                    (job_id, employer_name, job_title, description,
-                     job_apply_link, query, date_posted)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    job.job_id,
-                    job.employer_name,
-                    job.job_title,
-                    job.description,
-                    job.job_apply_link,
-                    job.query,
-                    job.date_posted,
-                ),
-            )
-            if conn.execute("SELECT changes()").fetchone()[0] > 0:
-                inserted += 1
-        except sqlite3.Error as exc:
-            logger.error("Ошибка записи job_id=%s: %s", job.job_id, exc)
-
-    conn.commit()
-    return inserted
 
 
 # ---------------------------------------------------------------------------
@@ -512,94 +469,7 @@ def scrape_search_page(
     return results
 
 
-def scrape_query(
-        query: str, api_key: str, conn: sqlite3.Connection
-) -> list[JobRecord]:
-    """
-    Полный цикл парсинга для одного ключевого слова.
-    Включает Circuit Breaker для экстренной остановки при сбоях API.
-    """
-    all_cards: list[dict[str, str]] = []
 
-    for page in range(MAX_PAGES):
-        start = page * 10
-        cards = scrape_search_page(query, start=start, api_key=api_key)
-
-        if not cards:
-            logger.info("Больше нет результатов, завершаем пагинацию.")
-            break
-
-        all_cards.extend(cards)
-        if page < MAX_PAGES - 1:
-            _batch_pause()
-
-    if not all_cards:
-        return []
-
-    new_cards: list[dict[str, str]] = []
-    for card_data in all_cards:
-        if job_exists(conn, card_data["job_id"]):
-            logger.info(
-                "  ⏭ job_id=%s уже в базе, пропуск загрузки описания.",
-                card_data["job_id"],
-            )
-        else:
-            new_cards.append(card_data)
-
-    if not new_cards:
-        logger.info("Все %d вакансий для '%s' уже в базе.", len(all_cards), query)
-        return []
-
-    logger.info(
-        "Новых карточек для '%s': %d из %d. Загружаем описания...",
-        query,
-        len(new_cards),
-        len(all_cards),
-    )
-
-    jobs: list[JobRecord] = []
-    consecutive_errors = 0  # Счётчик для Circuit Breaker
-
-    for i, card_data in enumerate(new_cards, start=1):
-        # --- Circuit Breaker ---
-        if consecutive_errors >= 5:
-            logger.critical(
-                "🚨 Circuit Breaker сработал: 5 ошибок API подряд. "
-                "Прерываем сбор описаний для запроса '%s', чтобы не жечь кредиты.", query
-            )
-            break
-
-        logger.info(
-            "  [%d/%d] Описание: %s — %s",
-            i,
-            len(new_cards),
-            card_data["employer_name"],
-            card_data["job_title"],
-        )
-
-        description = _fetch_job_description(card_data["job_id"], query, api_key)
-
-        # Если API отвалился с 500-й ошибкой или таймаутом
-        if description is None:
-            consecutive_errors += 1
-            logger.warning("⚠️ Ошибка сети/API для %s. Ошибок подряд: %d/5", card_data["job_id"], consecutive_errors)
-            continue  # Пропускаем, вакансия останется неспрасенной и подхватится в следующий раз
-
-        # Успешный запрос (даже если само описание пустое "") - сбрасываем счетчик
-        consecutive_errors = 0
-
-        job = JobRecord(
-            job_id=card_data["job_id"],
-            employer_name=card_data["employer_name"],
-            job_title=card_data["job_title"],
-            description=description,
-            job_apply_link=f"{INDEED_BASE}/viewjob?jk={card_data['job_id']}",
-            query=query,
-            date_posted="",
-        )
-        jobs.append(job)
-
-    return jobs
 
 
 # ---------------------------------------------------------------------------
@@ -883,53 +753,12 @@ def main() -> None:
             fetch_descriptions_for_approved(api_key, conn)
             return
 
-        # Если не указаны фазы и не dry_run, запускаем полный цикл (legacy)
-        total_new = 0
-        total_skipped = 0
-
-        for query in SEARCH_QUERIES:
-            logger.info("\n🔍 Поиск: '%s'", query)
-            jobs = scrape_query(query, api_key, conn)
-
-            if not jobs:
-                logger.warning("Нет новых результатов для '%s'.", query)
-                continue
-
-            if dry_run:
-                logger.info("--- ИНСПЕКЦИЯ (%d валидных вакансий, без сохранения в БД) ---", len(jobs))
-                for idx, job in enumerate(jobs, 1):
-                    logger.info(
-                        "   [%d] ID: %s | Компания: %s | Должность: %s | Длина описания: %d",
-                        idx,
-                        job.job_id,
-                        job.employer_name,
-                        job.job_title,
-                        len(job.description),
-                    )
-                continue
-
-            new_count = save_jobs(conn, jobs)
-            skipped = len(jobs) - new_count
-            total_new += new_count
-            total_skipped += skipped
-
-            logger.info(
-                "  → '%s': %d новых, %d дубликатов пропущено.",
-                query,
-                new_count,
-                skipped,
-            )
-        if not dry_run:
-            logger.info(
-                "Итого: %d новых вакансий сохранено, %d дубликатов пропущено.",
-                total_new,
-                total_skipped,
-            )
-        else:
-            logger.info("Режим инспекции завершён. База данных не изменялась.")
+        # Если не указаны фазы, выводим сообщение с требованием выбора фазы
+        logger.error("Укажите режим запуска через CLI флаги: --phase1 (сбор карточек) или --phase2 (загрузка описаний для card_approved). Также доступно --test-junk.")
+        sys.exit(1)
     finally:
         conn.close()
-    logger.info("Signal Ingestor v3.1 завершён.")
+    logger.info("Signal Ingestor v3.4 завершён.")
 
 
 if __name__ == "__main__":
