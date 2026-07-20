@@ -305,9 +305,11 @@ def _extract_job_cards(soup: BeautifulSoup) -> list[Tag]:
     return cards
 
 
-def _parse_card(card: Tag) -> dict[str, str]:
+def _parse_card(card: Tag) -> dict[str, str] | None:
     """
-    Извлекает данные из одной карточки вакансии (чистый парсинг, без отсеивания и валидации).
+    Извлекает данные из одной карточки вакансии.
+    Использует цепочку надёжных фоллбеков (Robust Fallback Chain) для поиска названия компании
+    и строго возвращает None, если employer_name пустой или состоит только из пробелов.
     """
     # --- Job ID ---
     job_id: str = ""
@@ -352,26 +354,54 @@ def _parse_card(card: Tag) -> dict[str, str]:
             if h2:
                 title = h2.get_text(strip=True)
 
-    # --- Company Name ---
+    # --- Company Name (Robust Fallback Chain) ---
     company: str = ""
 
-    company_selectors = [
-        card.find(attrs={"data-testid": "company-name"}),
-        card.find(class_=re.compile(r"(^|\s)companyName(\s|$)", re.I)),
-        card.find("a", class_=re.compile(r"company", re.I)),
-        card.find(attrs={"class": re.compile(r"company", re.I)}),
-    ]
+    # 1. [data-testid="company-name"] (Standard)
+    el_testid = card.find(attrs={"data-testid": "company-name"})
+    if el_testid:
+        company = el_testid.get_text(strip=True)
 
-    for el in company_selectors:
-        if el:
-            company = el.get_text(strip=True)
-            if company:
-                break
+    # 2. Look for span or div elements immediately following the h2 job title element
+    if not company:
+        h2 = card.find("h2")
+        if h2:
+            candidates = h2.find_next_siblings(["span", "div"])
+            if not candidates and h2.parent:
+                candidates = h2.parent.find_next_siblings(["span", "div"])
+            for cand in candidates:
+                if cand:
+                    text = cand.get_text(strip=True)
+                    # Проверяем адекватность длины (чтобы не захватить блок описания)
+                    if text and len(text) < 100:
+                        company = text
+                        break
+
+    # 3. Look for any element that has a href containing /cmp/
+    if not company:
+        link_cmp = card.find("a", href=re.compile(r"/cmp/", re.I))
+        if link_cmp:
+            company = link_cmp.get_text(strip=True)
+
+    # 4. If all fail, look for the first child inside the div with class company_location (or similar container)
+    if not company:
+        loc_container = card.find("div", class_=re.compile(r"(company_location|companyName|company|employer)", re.I))
+        if loc_container:
+            first_child = loc_container.find(["span", "a", "div"], recursive=False)
+            if first_child:
+                company = first_child.get_text(strip=True)
+            if not company:
+                company = loc_container.get_text(strip=True)
+
+    # Strict Validation: Если после всех проверок название компании пустое — отбрасываем карточку
+    company_clean = company.strip()
+    if not company_clean:
+        return None
 
     return {
         "job_id": str(job_id).strip(),
         "job_title": str(title).strip(),
-        "employer_name": str(company).strip(),
+        "employer_name": company_clean,
     }
 
 
@@ -532,12 +562,15 @@ def _run_test_junk() -> None:
         logger.info("🔍 [Карточка #%d] Сырой ID: %s | Текст: '%s...'", i, raw_id, raw_text)
 
         parsed = _parse_card(card)
-        logger.info(
-            "   📦 ЧИСТЫЙ ПАРСИНГ (БЕЗ ВАЛИДАЦИИ): ID='%s' | Компания='%s' | Должность='%s'",
-            parsed["job_id"],
-            parsed["employer_name"],
-            parsed["job_title"],
-        )
+        if parsed is None:
+            logger.info("   🚫 ЧИСТЫЙ ПАРСИНГ: Карточка пропущена (Strict Validation: пустое название компании или ID/должность).")
+        else:
+            logger.info(
+                "   📦 ЧИСТЫЙ ПАРСИНГ (БЕЗ ВАЛИДАЦИИ): ID='%s' | Компания='%s' | Должность='%s'",
+                parsed["job_id"],
+                parsed["employer_name"],
+                parsed["job_title"],
+            )
         logger.info("-" * 70)
 
     logger.info("ИТОГО ПО ТЕСТОВОЙ ИНСПЕКЦИИ (ЧИСТЫЙ ПАРСИНГ):")

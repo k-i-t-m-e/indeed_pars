@@ -1,7 +1,7 @@
 # Dev Log — Signal-Based Outbound System (`indeed_pars`)
 
 > **Проект:** Автоматизированный B2B-конвейер лидогенерации и квалификации через Indeed, ScraperAPI и OpenAI  
-> **Текущая версия:** v3.4 (Decoupled State Machine Pipeline)  
+> **Текущая версия:** v3.5 (Robust Company Name Extraction)  
 > **Дата обновления:** 2026-07-20  
 
 ---
@@ -32,6 +32,14 @@
 ### 1.3 Потоковая запись и безопасность при Ctrl+C
 - Записи вставляются и обновляются в БД в потоковом режиме (`streaming inserts`) с мгновенным вызовом `conn.commit()` после каждой строки.
 - Циклы обернуты в `try...except KeyboardInterrupt`, что гарантирует сохранение прогресса и безопасное закрытие соединения при прерывании пользователем.
+
+### 1.4 Robust Company Name Extraction (v3.5)
+- **Цепочка надёжных фоллбеков (Robust Fallback Chain):** Из-за обфускации CSS-классов (Emotion/CSS-in-JS) и изменения вёрстки карточек на странице выдачи, старые селекторы по классам, содержащим `company`, перестали находить работодателей (до ~30% пропусков). В `_parse_card` внедрена структурно-атрибутная цепочка проверок по приоритету:
+  1. `[data-testid="company-name"]` (Стандартный атрибут Indeed).
+  2. Поиск `span` или `div` сразу после элемента заголовка `h2.jobTitle` (`h2.find_next_siblings(["span", "div"])`).
+  3. Поиск ссылок с внутренним профилем работодателя (`a[href*="/cmp/"]`).
+  4. Поиск первого дочернего элемента внутри контейнера локации/компании (`div.company_location` / `div.company`).
+- **Strict Validation:** Если после прохождения всей цепочки `employer_name` остаётся пустым или содержит только пробелы, функция `_parse_card` строго возвращает `None` и карточка отбрасывается. В базу данных записываются только карточки с корректно определённым работодателем.
 
 ---
 
@@ -174,3 +182,4 @@ sqlite3 leads.db "SELECT employer_name, job_title, pain_point, icebreaker FROM j
 | 2026-07-20 | **v3.2.1: Selectors Optimization & VJK Verification** — Подтверждена успешная работа VJK Trick (обход HTTP 500 от Cloudflare и стабильная загрузка описаний). Расширено покрытие CSS-селекторов для названий компаний (`[data-testid="company-name"]`, `.companyName`, `[class*="company"]`, `a[class*="company"]`) и описаний (`.jobsearch-JobComponent-description`, `.jobsearch-BodyContainer`, `[class*="jobsearch-jobDescriptionText"]`). |
 | 2026-07-20 | **v3.3: Two-Stage Decoupled Pipeline & State Machine** — Разделение сбора данных на `--phase1` (`ingest_cards_only`) и `--phase2` (`fetch_descriptions_for_approved`) для асинхронной интеграции с внешними AI-скриптами через SQLite. Внедрён Anti-Enterprise Regex фильтр (`hospital`, `health`, `gov`, `spacex`, `amazon`, `school`, `university`, `police`, `county`, `state of`), отклоняющий B2C/госструктуры со статусом `junk_b2c` (валидные получают `card_fetched`, одобренные LLM `card_approved` → `desc_fetched`). Реализована потоковая запись (streaming inserts) с безопасным завершением по Ctrl+C (`try...except KeyboardInterrupt`). |
 | 2026-07-20 | **v3.4: Dual-Mode AI Engine (`llm_processor.py`)** — Рефакторинг AI-модуля для работы в двух режимах через CLI-флаги (State Machine): `--filter` (Phase 1.5: Pydantic-валидация `CardEvaluation`, перевод `card_fetched` → `card_approved` / `card_rejected` для экономии ScraperAPI-кредитов) и `--extract` (Phase 3: извлечение болей и генерация 1-строчных B2B-айсбрекеров через `ExtractedLead`, перевод `desc_fetched` → `processed`). Сохранена потоковая SQLite-запись с экспоненциальной задержкой при Rate Limits. |
+| 2026-07-20 | **v3.5: Robust Company Name Extraction** — Переход от хрупких селекторов по классам к структурным и атрибутным фоллбекам в `_parse_card` (Robust Fallback Chain: `data-testid="company-name"`, соседние элементы после `h2`, ссылки `/cmp/`, дочерние элементы `company_location`). Внедрена строгая валидация (Strict Validation): карточки с пустым `employer_name` отбрасываются до записи в БД (`return None`). |

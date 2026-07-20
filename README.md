@@ -1,6 +1,6 @@
 # Indeed B2B Lead Parsing & AI Enrichment Pipeline (`indeed_pars`)
 
-![Version](https://img.shields.io/badge/version-v3.4_Decoupled-blue.svg)
+![Version](https://img.shields.io/badge/version-v3.5_Robust_Extraction-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.10%2B-green.svg)
 ![ScraperAPI](https://img.shields.io/badge/ScraperAPI-Premium_Residential-orange.svg)
 ![OpenAI](https://img.shields.io/badge/OpenAI-gpt--4o--mini_Structured-purple.svg)
@@ -72,6 +72,7 @@
   - **Phase 1 (`--phase1`):** Сбор только легких карточек без траты кредитов на описание. Встроенный **Anti-Enterprise Regex** мгновенно отсекает B2C, госорганы, больницы, полицию и корпорации (`spacex`, `amazon`, `google`, `state of` и др.) со статусом `junk_b2c`.
   - **Phase 2 (`--phase2`):** Скачивание описаний **только** для лидов, одобренных LLM (`card_approved`).
 - **Потоковая запись и Ctrl+C Safety:** Мгновенный `conn.commit()` после каждой строки. Оборачивание циклов в `try...except KeyboardInterrupt` гарантирует сохранение прогресса при прерывании.
+- **Robust Company Name Extraction (`v3.5`):** Для обхода обфускации CSS-классов (Emotion/React) на Indeed применяется многоуровневая цепочка фоллбеков (`[data-testid="company-name"]` → соседние элементы после `h2` → ссылки `/cmp/` → дочерние элементы `company_location`). Внедрена **Strict Validation**: карточки без имени компании отбрасываются до записи в БД, гарантируя 100% покрытие по работодателям.
 - **Инспекция без записи:** Поддержка флагов `--test-junk` (инспекция тестового HTML с мусором) и `--dry-run` / `--inspect` (боевой парсинг без записи в БД).
 
 ### 2. LLM-движок квалификации (`llm_processor.py`)
@@ -203,4 +204,4 @@ indeed_pars/
 ```
 
 ---
-*Документация актуализирована для версии **v3.4 (Decoupled State Machine Pipeline)***. Подробная история всех архитектурных решений доступна в [dev_log.md](file:///home/kittme/Projects/indeed_tests/dev_log.md).
+*Документация актуализирована для версии **v3.5 (Robust Company Name Extraction)***. Подробная история всех архитектурных решений доступна в [dev_log.md](file:///home/kittme/Projects/indeed_tests/dev_log.md).
