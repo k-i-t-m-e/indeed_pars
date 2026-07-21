@@ -1,9 +1,9 @@
 """
-Signal Ingestor v3.1 — Модуль 1/4 системы Signal-Based Outbound.
+Signal Ingestor v3.7 — Модуль 1/4 системы Signal-Based Outbound.
 
-Парсит свежие вакансии с www.indeed.com через ScraperAPI
-(premium-прокси, ротация IP, обход Cloudflare, JS-рендеринг)
-и сохраняет уникальные записи в SQLite (leads.db).
+Парсит свежие вакансии с www.indeed.com, ca.indeed.com и uk.indeed.com через ScraperAPI
+(premium-прокси, ротация IP, обход Cloudflare, JS-рендеринг, мульти-региональность)
+и сохраняет уникальные записи в SQLite (leads.db) с фильтрацией устаревших вакансий.
 """
 
 from __future__ import annotations
@@ -34,8 +34,30 @@ SCRAPER_API_URL: str = "http://api.scraperapi.com/"
 INDEED_BASE: str = "https://www.indeed.com"
 DB_PATH: str = "leads.db"
 
-# Ключевые слова для поиска вакансий
-SEARCH_QUERIES: list[str] = ["data entry", "AS400"]
+# Ключевые слова для поиска вакансий (14 target B2B automation queries across ERPs, Logistics, Manual Operations)
+SEARCH_QUERIES: list[str] = [
+    # Legacy ERPs & Software
+    "AS400",
+    "JD Edwards",
+    "Infor",
+    "Sage 100",
+    "QuickBooks Desktop",
+    "Epicor",
+    # Manual Operations & Data Entry
+    "order entry specialist",
+    "invoice processing clerk",
+    "data reconciliation",
+    # Logistics & Supply Chain
+    "freight coordinator",
+    "logistics data entry",
+    "vendor portal",
+    # E-commerce & Market Data
+    "price tracking",
+    "catalog management",
+]
+
+# Целевые регионы для сбора сигналов
+TARGET_COUNTRIES: list[str] = ["us", "ca", "uk"]
 
 # Пагинация — жёсткий лимит для контроля расхода кредитов
 MAX_PAGES: int = 3
@@ -52,7 +74,7 @@ RENDER: bool = True
 # Premium-прокси (резидентные IP, обязательно для Indeed)
 PREMIUM: bool = True
 
-# Локализация Indeed
+# Локализация Indeed по умолчанию
 COUNTRY_CODE: str = "us"
 
 # Retry-механизм для серверных ошибок ScraperAPI (500/502/503) и таймаутов
@@ -77,15 +99,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Модель данных
-# ---------------------------------------------------------------------------
-
-
-
-
-
-# ---------------------------------------------------------------------------
-# Утилиты
+# Утилиты и маршрутизация доменов
 # ---------------------------------------------------------------------------
 
 
@@ -108,13 +122,24 @@ def _batch_pause() -> None:
     time.sleep(BATCH_DELAY)
 
 
+def _get_indeed_domain(country: str) -> str:
+    """Возвращает локализованный домен Indeed для заданной страны."""
+    c = country.lower()
+    if c == "ca":
+        return "https://ca.indeed.com"
+    elif c in ("uk", "gb"):
+        return "https://uk.indeed.com"
+    else:
+        return "https://www.indeed.com"
+
+
 # ---------------------------------------------------------------------------
 # Работа с базой данных
 # ---------------------------------------------------------------------------
 
 
 def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
-    """Создаёт/открывает SQLite базу и гарантирует наличие таблицы jobs."""
+    """Создаёт/открывает SQLite базу и гарантирует наличие таблицы jobs и колонки country."""
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute(
@@ -128,12 +153,22 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
             job_apply_link  TEXT,
             query           TEXT,
             date_posted     TEXT,
+            country         TEXT,
             status          TEXT    NOT NULL DEFAULT 'new',
             ingested_at     TEXT    DEFAULT (datetime('now'))
         );
         """
     )
     conn.commit()
+
+    # Миграция: добавляем колонку country, если она отсутствует
+    try:
+        conn.execute("ALTER TABLE jobs ADD COLUMN country TEXT;")
+        conn.commit()
+        logger.info("Migration: added column 'country' to table 'jobs'.")
+    except sqlite3.OperationalError:
+        pass
+
     logger.info("База данных '%s' готова.", db_path)
     return conn
 
@@ -146,17 +181,18 @@ def job_exists(conn: sqlite3.Connection, job_id: str) -> bool:
     return row is not None
 
 
-
-
-
 # ---------------------------------------------------------------------------
 # HTTP-запросы через ScraperAPI
 # ---------------------------------------------------------------------------
 
 
-def _fetch_via_scraper(target_url: str, api_key: str, render_js: bool = RENDER) -> BeautifulSoup | None:
+def _fetch_via_scraper(
+    target_url: str,
+    api_key: str,
+    render_js: bool = RENDER,
+    country_code: str = COUNTRY_CODE,
+) -> BeautifulSoup | None:
     """
-
     Загружает целевую страницу через ScraperAPI с механизмом повторных попыток.
 
     ScraperAPI берёт на себя:
@@ -173,12 +209,10 @@ def _fetch_via_scraper(target_url: str, api_key: str, render_js: bool = RENDER) 
     Returns:
         BeautifulSoup объект или None при ошибке.
     """
-
-
     params: dict[str, str] = {
         "api_key": api_key,
         "url": target_url,
-        "country_code": COUNTRY_CODE,
+        "country_code": country_code,
     }
 
     # Гибкое управление рендерингом для экономии кредитов
@@ -194,11 +228,12 @@ def _fetch_via_scraper(target_url: str, api_key: str, render_js: bool = RENDER) 
 
     for attempt in range(1, MAX_RETRIES + 1):
         logger.info(
-            "ScraperAPI → %s (попытка %d/%d, JS=%s)",
+            "ScraperAPI → %s (попытка %d/%d, JS=%s, region=%s)",
             target_url,
             attempt,
             MAX_RETRIES,
-            render_js
+            render_js,
+            country_code.upper(),
         )
 
         try:
@@ -275,14 +310,15 @@ def _fetch_via_scraper(target_url: str, api_key: str, render_js: bool = RENDER) 
 
     return None
 
+
 # ---------------------------------------------------------------------------
-# Парсинг Indeed (Чистый парсинг без валидации)
+# Парсинг Indeed (со строгой валидацией и проверкой свежести)
 # ---------------------------------------------------------------------------
 
 
 def _extract_job_cards(soup: BeautifulSoup) -> list[Tag]:
     """
-    Ищет карточки вакансий в HTML выдачи Indeed (без фильтрации).
+    Ищет карточки вакансий в HTML выдачи Indeed.
     """
     cards: list[Tag] = []
 
@@ -309,8 +345,8 @@ def _extract_job_cards(soup: BeautifulSoup) -> list[Tag]:
 def _parse_card(card: Tag) -> dict[str, str] | None:
     """
     Извлекает данные из одной карточки вакансии.
-    Использует цепочку надёжных фоллбеков (Robust Fallback Chain) для поиска названия компании
-    и строго возвращает None, если employer_name пустой или состоит только из пробелов.
+    Использует цепочку надёжных фоллбеков (Robust Fallback Chain) для поиска названия компании,
+    проверяет свежесть даты (отбрасывает устаревшие 14+/30+ days ago) и строго возвращает None при ошибках.
     """
     # --- Job ID ---
     job_id: str = ""
@@ -373,7 +409,6 @@ def _parse_card(card: Tag) -> dict[str, str] | None:
             for cand in candidates:
                 if cand:
                     text = cand.get_text(strip=True)
-                    # Проверяем адекватность длины (чтобы не захватить блок описания)
                     if text and len(text) < 100:
                         company = text
                         break
@@ -384,7 +419,7 @@ def _parse_card(card: Tag) -> dict[str, str] | None:
         if link_cmp:
             company = link_cmp.get_text(strip=True)
 
-    # 4. If all fail, look for the first child inside the div with class company_location (or similar container)
+    # 4. If all fail, look for the first child inside the div with class company_location
     if not company:
         loc_container = card.find("div", class_=re.compile(r"(company_location|companyName|company|employer)", re.I))
         if loc_container:
@@ -394,49 +429,56 @@ def _parse_card(card: Tag) -> dict[str, str] | None:
             if not company:
                 company = loc_container.get_text(strip=True)
 
-    # Strict Validation: Если после всех проверок название компании пустое — отбрасываем карточку
     company_clean = company.strip()
     if not company_clean:
         return None
+
+    # --- Date Posted & Freshness Filter ---
+    date_text: str = ""
+    date_el = card.find(attrs={"data-testid": "myJobsStateDate"})
+    if not date_el:
+        date_el = card.find("span", class_=re.compile(r"date", re.I))
+    if not date_el:
+        date_el = card.find(class_=re.compile(r"(^|\s)date(\s|$)", re.I))
+    if date_el:
+        date_text = date_el.get_text(strip=True)
+
+    if date_text:
+        date_lower = date_text.lower()
+        # Если дата содержит 30+ days ago, 14+ days ago или число дней >= 14 — отбрасываем
+        if any(token in date_lower for token in ("30+", "14+", "30 days", "14 days")):
+            logger.info("  ⏳ Пропущена устаревшая вакансия (date: '%s') -> %s", date_text, company_clean)
+            return None
+        match_days = re.search(r"(\d+)\s+days?\s+ago", date_lower)
+        if match_days and int(match_days.group(1)) >= 14:
+            logger.info("  ⏳ Пропущена устаревшая вакансия (date: '%s') -> %s", date_text, company_clean)
+            return None
 
     return {
         "job_id": str(job_id).strip(),
         "job_title": str(title).strip(),
         "employer_name": company_clean,
+        "date_posted": date_text,
     }
 
 
-def _fetch_job_description(job_id: str, query: str, api_key: str, render_js: bool = True) -> str | None:
+def _fetch_job_description(
+    job_id: str, query: str, api_key: str, render_js: bool = True, country: str = "us"
+) -> str | None:
     """
     Загружает описание вакансии через ScraperAPI используя VJK Trick
     и конвертирует HTML-контейнер описания в Markdown.
-
-    Вместо прямого запроса к /viewjob (который Cloudflare блокирует с HTTP 500),
-    запрашиваем стандартную страницу поисковой выдачи с параметром &vjk={job_id}.
-    Indeed автоматически раскрывает описание этой вакансии в правой панели.
-    JS-рендеринг включён (render_js=True), т.к. панель описания рендерится на клиенте.
-
-    Args:
-        job_id: Уникальный идентификатор вакансии (data-jk).
-        query: Исходный поисковый запрос (для формирования URL выдачи).
-        api_key: Ключ ScraperAPI.
-        render_js: Использовать ли клиентский рендеринг JS в ScraperAPI.
-
-    Returns:
-        Очищенный Markdown-текст описания, пустую строку если описание не найдено, или None при ошибке сети/API.
     """
+    indeed_base = _get_indeed_domain(country)
     encoded_query = quote_plus(query)
-    target_url = f"{INDEED_BASE}/jobs?q={encoded_query}&vjk={job_id}"
+    target_url = f"{indeed_base}/jobs?q={encoded_query}&vjk={job_id}"
 
     _batch_pause()
-    # VJK Trick: запрашиваем поисковую выдачу с JS-рендерингом.
-    # Indeed откроет описание в правой панели, Cloudflare пропустит запрос.
-    soup = _fetch_via_scraper(target_url, api_key, render_js=render_js)
+    soup = _fetch_via_scraper(target_url, api_key, render_js=render_js, country_code=country)
 
     if not soup:
-        return None  # Явный сигнал об ошибке сети/ScraperAPI
+        return None
 
-    # Основной контейнер описания и фоллбеки (правая панель VJK)
     desc_selectors = [
         soup.find("div", id="jobDescriptionText"),
         soup.find(class_=re.compile(r"(^|\s)jobsearch-JobComponent-description(\s|$)", re.I)),
@@ -456,35 +498,28 @@ def _fetch_job_description(job_id: str, query: str, api_key: str, render_js: boo
 
 
 def scrape_search_page(
-    query: str, start: int, api_key: str
+    query: str, start: int, api_key: str, country: str = "us"
 ) -> list[dict[str, str]]:
     """
-    Парсит одну страницу поисковой выдачи Indeed через ScraperAPI.
-
-    Args:
-        query: Ключевое слово для поиска.
-        start: Смещение пагинации (0, 10, 20...).
-        api_key: Ключ ScraperAPI.
-
-    Returns:
-        Список словарей с данными карточек.
+    Парсит одну страницу поисковой выдачи Indeed в заданном регионе через ScraperAPI.
     """
+    indeed_base = _get_indeed_domain(country)
     encoded_query = quote_plus(query)
     target_url = (
-        f"{INDEED_BASE}/jobs?q={encoded_query}&sort=date&start={start}"
+        f"{indeed_base}/jobs?q={encoded_query}&sort=date&start={start}"
     )
 
-    logger.info("--- Страница start=%d для '%s' ---", start, query)
-    soup = _fetch_via_scraper(target_url, api_key)
+    logger.info("--- Страница start=%d для '%s' [%s] ---", start, query, country.upper())
+    soup = _fetch_via_scraper(target_url, api_key, country_code=country)
     if not soup:
         return []
 
     cards = _extract_job_cards(soup)
     if not cards:
         logger.warning(
-            "Карточки вакансий не найдены (start=%d). "
-            "Конец выдачи или изменилась вёрстка Indeed.",
+            "Карточки вакансий не найдены (start=%d, region=%s). Конец выдачи или изменилась вёрстка.",
             start,
+            country.upper(),
         )
         return []
 
@@ -497,107 +532,80 @@ def scrape_search_page(
             results.append(parsed)
 
     logger.info(
-        "Извлечено %d валидных карточек из %d.", len(results), len(cards)
+        "Извлечено %d свежих валидных карточек из %d.", len(results), len(cards)
     )
     return results
 
 
-
-
-
 # ---------------------------------------------------------------------------
-# Точка входа
+# Фазы сбора (Phase 1 и Phase 2)
 # ---------------------------------------------------------------------------
 
 
 def _run_test_junk() -> None:
     """
-    Тестовый режим (--test-junk): инспекция каждой найденной карточки со всевозможным мусором
-    БЕЗ ЗАПИСИ В БД. Показывает сырую структуру и результат валидации для каждого элемента.
+    Тестовый режим (--test-junk): инспекция карточек со всевозможным мусором и старыми датами БЕЗ ЗАПИСИ В БД.
     """
     logger.info("=" * 70)
     logger.info("🧪 ЗАПУСК ТЕСТОВОЙ ИНСПЕКЦИИ КАРТОЧЕК (--test-junk)")
-    logger.info("Режим: БЕЗ ЗАПИСИ В БД. Полный анализ каждого найденного HTML-элемента.")
+    logger.info("Режим: БЕЗ ЗАПИСИ В БД. Полный анализ каждого элемента, включая свежесть даты.")
     logger.info("=" * 70)
 
     mock_html = """
     <div class="jobsearch-ResultsList">
-        <!-- 1. Мусор без data-jk (отсутствует ID), но есть класс заголовка -->
         <div class="card">
             <a class="jcs-JobTitle"><span>Data Scientist</span></a>
             <span data-testid="company-name">Google</span>
+            <span class="date">Just posted</span>
         </div>
-        <!-- 2. Мусор без компании (анонимная вакансия/реклама) -->
-        <div class="card" data-jk="junk_no_comp_001">
+        <div class="card" data-jk="stale_job_001">
             <h2 class="jobTitle"><span>Python Developer</span></h2>
+            <span data-testid="company-name">Legacy Systems Corp</span>
+            <span class="date">30+ days ago</span>
         </div>
-        <!-- 3. Мусор без названия вакансии -->
-        <div class="card" data-jk="junk_no_title_002">
-            <span data-testid="company-name">Microsoft</span>
+        <div class="card" data-jk="stale_job_002">
+            <h2 class="jobTitle"><span>AS400 Developer</span></h2>
+            <span data-testid="company-name">Logistics Hub</span>
+            <span class="date">14+ days ago</span>
         </div>
-        <!-- 4. Мусор с пустой компанией (только пробелы) -->
-        <div class="card" data-jk="junk_empty_comp_003">
-            <h2 class="jobTitle"><span>Backend Engineer</span></h2>
-            <span data-testid="company-name">   </span>
-        </div>
-        <!-- 5. Валидная по структуре, но с пустым описанием -->
-        <div class="card" data-jk="junk_empty_desc_004">
-            <h2 class="jobTitle"><span>AS400 Legacy Operator</span></h2>
-            <span data-testid="company-name">OldSchool Bank</span>
-        </div>
-        <!-- 6. Абсолютно валидная карточка -->
         <div class="card" data-jk="valid_lead_999">
             <h2 class="jobTitle"><span>Data Entry Automation Specialist</span></h2>
             <span data-testid="company-name">Modern B2B Sales Corp</span>
+            <span class="date">3 days ago</span>
         </div>
     </div>
     """
     soup = BeautifulSoup(mock_html, "html.parser")
     cards = _extract_job_cards(soup)
-    logger.info("Найдено карточек в HTML (через _extract_job_cards): %d", len(cards))
+    logger.info("Найдено карточек в HTML: %d", len(cards))
     logger.info("-" * 70)
 
     for i, card in enumerate(cards, 1):
-        # Извлекаем сырые атрибуты для наглядности
-        raw_id = card.get("data-jk", "НЕТ (атрибут data-jk отсутствует)")
+        raw_id = card.get("data-jk", "НЕТ")
         raw_text = card.get_text(separator=" ", strip=True)[:60]
-
-        logger.info("🔍 [Карточка #%d] Сырой ID: %s | Текст: '%s...'", i, raw_id, raw_text)
+        logger.info("🔍 [Карточка #%d] ID: %s | Текст: '%s...'", i, raw_id, raw_text)
 
         parsed = _parse_card(card)
         if parsed is None:
-            logger.info("   🚫 ЧИСТЫЙ ПАРСИНГ: Карточка пропущена (Strict Validation: пустое название компании или ID/должность).")
+            logger.info("   🚫 ЧИСТЫЙ ПАРСИНГ: Карточка пропущена (пустая компания или устаревшая дата 14+/30+).")
         else:
             logger.info(
-                "   📦 ЧИСТЫЙ ПАРСИНГ (БЕЗ ВАЛИДАЦИИ): ID='%s' | Компания='%s' | Должность='%s'",
+                "   📦 ЧИСТЫЙ ПАРСИНГ: ID='%s' | Компания='%s' | Должность='%s' | Дата='%s'",
                 parsed["job_id"],
                 parsed["employer_name"],
                 parsed["job_title"],
+                parsed.get("date_posted", ""),
             )
         logger.info("-" * 70)
-
-    logger.info("ИТОГО ПО ТЕСТОВОЙ ИНСПЕКЦИИ (ЧИСТЫЙ ПАРСИНГ):")
-    logger.info("  Всего найдено карточек: %d", len(cards))
-    logger.info("  📦 Извлечено записей: %d (100%%, валидация отключена)", len(cards))
-    logger.info("💾 ВНИМАНИЕ: Запись в БД (leads.db) отключена — база данных не затронута!")
-    logger.info("=" * 70)
 
 
 def ingest_cards_only(api_key: str, conn: sqlite3.Connection) -> None:
     """
-    Phase 1: Парсинг только карточек поисковой выдачи (без загрузки описаний).
-
-    Логика:
-    - Проходим по всем SEARCH_QUERIES и страницам пагинации.
-    - Извлекаем базовые данные (job_id, job_title, employer_name).
-    - Проверяем employer_name (и job_title) по Anti-Enterprise Regex (ANTI_ENTERPRISE_REGEX).
-    - При совпадении с блеклистом → stream insert со status = 'junk_b2c'.
-    - При прохождении блеклиста → stream insert со status = 'card_fetched'.
-    - Оборачиваем в try...except KeyboardInterrupt для безопасного выхода по Ctrl+C.
-    - НЕ вызываем _fetch_job_description (экономия кредитов ScraperAPI).
+    Phase 1: Парсинг только карточек поисковой выдачи по регионам TARGET_COUNTRIES
+    и запросам SEARCH_QUERIES с фильтрацией устаревших вакансий.
     """
     logger.info("=" * 70)
-    logger.info("🚀 ЗАПУСК ФАЗЫ 1: Сбор карточек без описаний (--phase1)")
+    logger.info("🚀 ЗАПУСК ФАЗЫ 1: Сбор карточек без описаний (--phase1 across %s)", TARGET_COUNTRIES)
     logger.info("=" * 70)
 
     total_fetched = 0
@@ -605,65 +613,69 @@ def ingest_cards_only(api_key: str, conn: sqlite3.Connection) -> None:
     total_skipped = 0
 
     try:
-        for query in SEARCH_QUERIES:
-            logger.info("\n🔍 Поиск (Фаза 1): '%s'", query)
+        for country in TARGET_COUNTRIES:
+            logger.info("\n🌍 --- Запуск парсинга для региона: %s ---", country.upper())
+            indeed_base = _get_indeed_domain(country)
 
-            for page in range(MAX_PAGES):
-                start = page * 10
-                cards = scrape_search_page(query, start=start, api_key=api_key)
+            for query in SEARCH_QUERIES:
+                logger.info("\n🔍 Поиск (Фаза 1): '%s' [%s]", query, country.upper())
 
-                if not cards:
-                    logger.info("Больше нет результатов для '%s', завершаем пагинацию.", query)
-                    break
+                for page in range(MAX_PAGES):
+                    start = page * 10
+                    cards = scrape_search_page(query, start=start, api_key=api_key, country=country)
 
-                for card_data in cards:
-                    job_id = card_data["job_id"]
-                    employer = card_data["employer_name"]
-                    title = card_data["job_title"]
+                    if not cards:
+                        logger.info("Больше нет результатов для '%s' [%s], завершаем пагинацию.", query, country.upper())
+                        break
 
-                    if job_exists(conn, job_id):
-                        total_skipped += 1
-                        continue
+                    for card_data in cards:
+                        job_id = card_data["job_id"]
+                        employer = card_data["employer_name"]
+                        title = card_data["job_title"]
+                        date_posted = card_data.get("date_posted", "")
 
-                    # Проверка Anti-Enterprise Regex (госструктуры, больницы, B2C, гиганты)
-                    is_blacklisted = bool(
-                        ANTI_ENTERPRISE_REGEX.search(employer) or ANTI_ENTERPRISE_REGEX.search(title)
-                    )
-                    status = "junk_b2c" if is_blacklisted else "card_fetched"
+                        if job_exists(conn, job_id):
+                            total_skipped += 1
+                            continue
 
-                    if is_blacklisted:
-                        logger.warning("  🚫 Отклонено блеклистом (status='%s'): %s — %s", status, employer, title)
-                        total_rejected += 1
-                    else:
-                        logger.info("  ✅ Сохранено (status='%s'): %s — %s", status, employer, title)
-                        total_fetched += 1
-
-                    # Streaming insert прямо в базу
-                    try:
-                        conn.execute(
-                            """
-                            INSERT OR IGNORE INTO jobs
-                                (job_id, employer_name, job_title, description,
-                                 job_apply_link, query, date_posted, status)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                job_id,
-                                employer,
-                                title,
-                                "",  # Описание пустое до Фазы 2
-                                f"{INDEED_BASE}/viewjob?jk={job_id}",
-                                query,
-                                "",
-                                status,
-                            ),
+                        is_blacklisted = bool(
+                            ANTI_ENTERPRISE_REGEX.search(employer) or ANTI_ENTERPRISE_REGEX.search(title)
                         )
-                        conn.commit()
-                    except sqlite3.Error as exc:
-                        logger.error("Ошибка записи job_id=%s: %s", job_id, exc)
+                        status = "junk_b2c" if is_blacklisted else "card_fetched"
 
-                if page < MAX_PAGES - 1:
-                    _batch_pause()
+                        if is_blacklisted:
+                            logger.warning("  🚫 Отклонено блеклистом (status='%s'): %s — %s [%s]", status, employer, title, country.upper())
+                            total_rejected += 1
+                        else:
+                            logger.info("  ✅ Сохранено (status='%s'): %s — %s [%s, date: %s]", status, employer, title, country.upper(), date_posted)
+                            total_fetched += 1
+
+                        try:
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO jobs
+                                    (job_id, employer_name, job_title, description,
+                                     job_apply_link, query, date_posted, country, status)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    job_id,
+                                    employer,
+                                    title,
+                                    "",  # Описание пустое до Фазы 2
+                                    f"{indeed_base}/viewjob?jk={job_id}",
+                                    query,
+                                    date_posted,
+                                    country,
+                                    status,
+                                ),
+                            )
+                            conn.commit()
+                        except sqlite3.Error as exc:
+                            logger.error("Ошибка записи job_id=%s: %s", job_id, exc)
+
+                    if page < MAX_PAGES - 1:
+                        _batch_pause()
 
     except KeyboardInterrupt:
         logger.warning("\n🛑 Прервано пользователем (Ctrl+C) во время Фазы 1! Сохраняем текущий прогресс...")
@@ -678,14 +690,7 @@ def ingest_cards_only(api_key: str, conn: sqlite3.Connection) -> None:
 def fetch_descriptions_for_approved(api_key: str, conn: sqlite3.Connection) -> None:
     """
     Phase 2: Загрузка тяжелых HTML-описаний только для одобренных карточек
-    и конвертация в Markdown.
-
-    Логика:
-    - Выбираем из БД записи со status = 'card_approved' (SELECT job_id, query FROM jobs WHERE status = 'card_approved').
-    - Оборачиваем цикл в try...except KeyboardInterrupt для корректного закрытия и сохранения прогресса по Ctrl+C.
-    - Вызываем _fetch_job_description с VJK Trick и render_js=True.
-    - Streaming DB Update: сразу выполняем UPDATE jobs SET description = ?, status = 'desc_fetched' WHERE job_id = ?.
-    - Вызываем conn.commit() после каждого успешного обновления.
+    с учётом региона (country) и конвертация в Markdown.
     """
     logger.info("=" * 70)
     logger.info("🚀 ЗАПУСК ФАЗЫ 2: Загрузка описаний для одобренных карточек (--phase2)")
@@ -694,7 +699,7 @@ def fetch_descriptions_for_approved(api_key: str, conn: sqlite3.Connection) -> N
     conn.row_factory = sqlite3.Row
     cursor = conn.execute(
         """
-        SELECT job_id, query
+        SELECT job_id, query, country
         FROM jobs
         WHERE status = 'card_approved'
         ORDER BY ingested_at ASC
@@ -716,20 +721,20 @@ def fetch_descriptions_for_approved(api_key: str, conn: sqlite3.Connection) -> N
         for i, row in enumerate(rows, start=1):
             job_id = row["job_id"]
             query = row.get("query") or ""
+            country = row["country"] if "country" in row.keys() and row["country"] else "us"
 
             logger.info(
-                "[%d/%d] Загрузка описания VJK (render_js=True) для job_id=%s",
-                i, len(rows), job_id
+                "[%d/%d] Загрузка описания VJK (render_js=True) для job_id=%s [%s]",
+                i, len(rows), job_id, country.upper()
             )
 
-            description = _fetch_job_description(job_id, query, api_key, render_js=True)
+            description = _fetch_job_description(job_id, query, api_key, render_js=True, country=country)
 
             if description is None:
                 errors += 1
                 logger.warning("  ⚠️ Ошибка сети/API для job_id=%s. Пропускаем.", job_id)
                 continue
 
-            # Streaming update со status = 'desc_fetched'
             conn.execute(
                 """
                 UPDATE jobs
@@ -755,14 +760,14 @@ def fetch_descriptions_for_approved(api_key: str, conn: sqlite3.Connection) -> N
 def main() -> None:
     """Основной цикл или выбор фазы через CLI аргументы (--phase1 / --phase2)."""
     logger.info("=" * 60)
-    logger.info("Signal Ingestor v3.2 запущен (ScraperAPI Premium + Indeed)")
+    logger.info("Signal Ingestor v3.7 запущен (ScraperAPI + Indeed Multi-Region US/CA/UK)")
     logger.info("=" * 60)
     logger.info(
-        "Конфигурация: premium=%s, render=%s, country=%s, "
+        "Конфигурация: premium=%s, render=%s, regions=%s, "
         "timeout=%d сек, batch_delay=%.1f сек, max_pages=%d, retries=%d",
         PREMIUM,
         RENDER,
-        COUNTRY_CODE,
+        TARGET_COUNTRIES,
         REQUEST_TIMEOUT,
         BATCH_DELAY,
         MAX_PAGES,
@@ -789,12 +794,11 @@ def main() -> None:
             fetch_descriptions_for_approved(api_key, conn)
             return
 
-        # Если не указаны фазы, выводим сообщение с требованием выбора фазы
         logger.error("Укажите режим запуска через CLI флаги: --phase1 (сбор карточек) или --phase2 (загрузка описаний для card_approved). Также доступно --test-junk.")
         sys.exit(1)
     finally:
         conn.close()
-    logger.info("Signal Ingestor v3.4 завершён.")
+    logger.info("Signal Ingestor завершён.")
 
 
 if __name__ == "__main__":
