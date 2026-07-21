@@ -1,10 +1,11 @@
 """
-LLM Processor — Dual-mode AI engine for B2B lead qualification and enrichment.
+LLM Processor — Dual-mode AI engine for B2B lead qualification and enrichment using Google Gemini.
 
 Supports two distinct phases in the decoupled state machine pipeline:
-  Phase 1.5 (--filter): Qualifies basic job cards (card_fetched -> card_approved/card_rejected)
+  Phase 1.5 (--filter): Qualifies and scores basic job cards (card_fetched -> card_approved/card_rejected)
+                        using Gemini 1.5 Flash and Pydantic Structured Outputs (LeadLiquidity).
   Phase 3   (--extract): Extracts pain points & cold email icebreakers from HTML descriptions
-                         (desc_fetched -> processed).
+                        (desc_fetched -> processed).
 """
 
 from __future__ import annotations
@@ -19,7 +20,8 @@ import time
 from typing import Any, TypeVar
 
 from dotenv import load_dotenv
-from openai import APIConnectionError, OpenAI, RateLimitError
+from google import genai
+from google.genai import types
 from pydantic import BaseModel, Field, ValidationError
 
 # ---------------------------------------------------------------------------
@@ -28,8 +30,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 load_dotenv()
 
-OPENAI_API_KEY: str | None = os.getenv("OPENAI_API_KEY")
-MODEL: str = "gpt-4o-mini"
+MODEL: str = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
 DB_PATH: str = "leads.db"
 
 # Rate-limit / retry settings
@@ -48,25 +49,28 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Pydantic Models — strict contracts for LLM outputs
+# Pydantic Models — strict contracts for Gemini outputs
 # ---------------------------------------------------------------------------
 
 T = TypeVar("T", bound=BaseModel)
 
 
-class CardEvaluation(BaseModel):
-    """Validated structure returned by the LLM during Phase 1.5 (--filter)."""
+class LeadLiquidity(BaseModel):
+    """Validated structure returned by Gemini during Phase 1.5 (--filter)."""
 
-    is_approved: bool = Field(
-        description="True if target is an SMB/tech-forward company suitable for $2k+ Python automation scripts. False otherwise."
+    liquidity_score: int = Field(
+        description="0 to 10 scale rating the liquidity of the lead."
     )
     reasoning: str = Field(
-        description="Short explanation of why the company/job title was approved or rejected."
+        description="1 sentence explaining the score."
+    )
+    is_approved: bool = Field(
+        description="True if score >= 7, else False."
     )
 
 
 class ExtractedLead(BaseModel):
-    """Validated structure returned by the LLM during Phase 3 (--extract)."""
+    """Validated structure returned by Gemini during Phase 3 (--extract)."""
 
     pain_point: str = Field(
         description="A concise 1-sentence summary of the specific manual data or operational pain point."
@@ -80,19 +84,17 @@ class ExtractedLead(BaseModel):
 # System Prompts
 # ---------------------------------------------------------------------------
 
-FILTER_SYSTEM_PROMPT: str = """\
-You are a strict B2B lead qualifier. Analyze the employer name and job title. \
-Is this a good target for selling custom Python automation/scraping scripts ($2k+ B2B contracts)? \
-Return is_approved=true if it's an SMB or tech-forward company hiring for data/process-heavy roles. \
-Return is_approved=false if it's a staffing agency, minimum wage physical labor, or a massive enterprise (unlikely to buy from a solo dev).
-
-You MUST respond with a valid JSON object containing EXACTLY these keys:
-{
-  "is_approved": boolean,
-  "reasoning": "string"
-}
-
-Do NOT include any text outside the JSON object."""
+FILTER_SYSTEM_PROMPT: str = (
+    "You are an expert B2B lead qualifier for a software developer selling custom Python automation, "
+    "web scrapers, and data pipelines ($2k+ B2B contracts). Analyze the employer_name and job_title.\n"
+    "Calculate a liquidity_score from 0 to 10:\n\n"
+    "    Score 8-10: Logistics, manufacturing, supply chain, or any company explicitly mentioning legacy systems "
+    "(e.g., AS400) or heavy manual data entry roles. Highly liquid.\n\n"
+    "    Score 5-7: Generic B2B offices, standard admin roles.\n\n"
+    "    Score 0-4: Government, hospitals/healthcare, schools, staffing agencies, B2C retail, or mega-tech "
+    "corporations (unlikely to buy from solo devs). Not liquid.\n"
+    "    Return is_approved=True ONLY if the score is 7 or higher."
+)
 
 
 EXTRACT_SYSTEM_PROMPT: str = """\
@@ -103,15 +105,7 @@ Rules for icebreaker:
 - Maximum 15 words.
 - Written in English.
 - No greetings (no "Hi", "Hello", "Dear", "Hey").
-- Reference the specific pain directly and casually.
-
-You MUST respond with a valid JSON object containing EXACTLY these keys:
-{
-  "pain_point": "string",
-  "icebreaker": "string"
-}
-
-Do NOT include any text outside the JSON object."""
+- Reference the specific pain directly and casually."""
 
 # ---------------------------------------------------------------------------
 # Database
@@ -126,8 +120,10 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA journal_mode=WAL;")
 
-    # Ensure columns exist for Phase 3 extraction
+    # Ensure columns exist for Phase 1.5 and Phase 3
     migrations = [
+        ("liquidity_score", "INTEGER"),
+        ("reasoning", "TEXT"),
         ("company_name", "TEXT"),
         ("pain_point", "TEXT"),
         ("icebreaker", "TEXT"),
@@ -146,111 +142,104 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
 
 
 # ---------------------------------------------------------------------------
-# OpenAI API interaction with exponential backoff
+# Gemini API interaction with exponential backoff
 # ---------------------------------------------------------------------------
 
 
-def _get_client() -> OpenAI:
-    """Creates an OpenAI client with API key validation."""
-    if not OPENAI_API_KEY:
+def _get_client() -> genai.Client:
+    """Creates a Gemini client using official google-genai SDK."""
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    if not api_key:
         logger.critical(
-            "OPENAI_API_KEY not found. Create a .env file containing OPENAI_API_KEY."
+            "GEMINI_API_KEY or GOOGLE_API_KEY not found. Create a .env file containing GEMINI_API_KEY."
         )
         sys.exit(1)
-    return OpenAI(api_key=OPENAI_API_KEY)
+    return genai.Client(api_key=api_key)
 
 
-def _call_llm(
-    client: OpenAI,
+def _call_gemini(
+    client: genai.Client,
     system_prompt: str,
     user_prompt: str,
     model_class: type[T],
     job_id: str,
 ) -> T | None:
     """
-    Sends a prompt to OpenAI API and returns a Pydantic-validated result.
-    Implements retry logic with exponential backoff for rate-limit errors.
+    Sends a prompt to Gemini using official google-genai SDK with Structured Outputs (response_schema)
+    and returns a Pydantic-validated result. Implements retry logic with exponential backoff.
     """
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            response = client.chat.completions.create(
+            response = client.models.generate_content(
                 model=MODEL,
-                response_format={"type": "json_object"},
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=0.7,
-                max_tokens=300,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    response_mime_type="application/json",
+                    response_schema=model_class,
+                    temperature=0.3,
+                ),
             )
 
-            raw_content = response.choices[0].message.content
-            if not raw_content:
-                logger.warning("  Empty response from OpenAI for job_id=%s", job_id)
+            if not response or not response.text:
+                logger.warning("  Empty response from Gemini for job_id=%s", job_id)
                 return None
 
-            parsed = json.loads(raw_content)
+            parsed = json.loads(response.text)
             result = model_class.model_validate(parsed)
             return result
 
-        except RateLimitError as exc:
-            delay = 2**attempt
-            logger.warning(
-                "  Rate limit (attempt %d/%d) for job_id=%s. Waiting %ds. Error: %s",
-                attempt,
-                MAX_RETRIES,
-                job_id,
-                delay,
-                exc,
-            )
-            if attempt < MAX_RETRIES:
-                time.sleep(delay)
-            else:
-                logger.error(
-                    "  Rate limit: exhausted all %d attempts for job_id=%s.",
+        except Exception as exc:
+            exc_str = str(exc).lower()
+            if any(k in exc_str for k in ("429", "quota", "rate", "resourceexhausted")):
+                delay = 2**attempt
+                logger.warning(
+                    "  Rate limit (attempt %d/%d) for job_id=%s. Waiting %ds. Error: %s",
+                    attempt,
                     MAX_RETRIES,
                     job_id,
+                    delay,
+                    exc,
                 )
+                if attempt < MAX_RETRIES:
+                    time.sleep(delay)
+                    continue
+                else:
+                    logger.error(
+                        "  Rate limit: exhausted all %d attempts for job_id=%s.",
+                        MAX_RETRIES,
+                        job_id,
+                    )
+                    return None
+            else:
+                logger.error(
+                    "  Error calling Gemini for job_id=%s (attempt %d/%d): %s",
+                    job_id,
+                    attempt,
+                    MAX_RETRIES,
+                    exc,
+                )
+                if attempt < MAX_RETRIES:
+                    time.sleep(2**attempt)
+                    continue
                 return None
-
-        except APIConnectionError as exc:
-            logger.error(
-                "  Connection error with OpenAI for job_id=%s: %s", job_id, exc
-            )
-            return None
-
-        except json.JSONDecodeError as exc:
-            logger.error(
-                "  Malformed JSON from OpenAI for job_id=%s: %s", job_id, exc
-            )
-            return None
-
-        except ValidationError as exc:
-            logger.error(
-                "  Pydantic validation failed for job_id=%s: %s", job_id, exc
-            )
-            return None
-
-        except Exception as exc:  # noqa: BLE001
-            logger.error("  Unexpected error for job_id=%s: %s", job_id, exc)
-            return None
 
     return None
 
 
 # ---------------------------------------------------------------------------
-# Phase 1.5: --filter (Qualify job cards)
+# Phase 1.5: --filter (Qualify & score job cards)
 # ---------------------------------------------------------------------------
 
 
-def run_filter_phase(client: OpenAI, conn: sqlite3.Connection) -> None:
+def run_filter_phase(client: genai.Client, conn: sqlite3.Connection) -> None:
     """
     Phase 1.5 (--filter):
-    Queries jobs with status='card_fetched', qualifies them using CardEvaluation,
-    and updates status to 'card_approved' or 'card_rejected'.
+    Queries jobs with status='card_fetched', qualifies them using LeadLiquidity (Gemini 1.5 Flash),
+    and updates status to 'card_approved' or 'card_rejected' along with liquidity_score and reasoning.
     """
     logger.info("=" * 70)
-    logger.info("🚀 PHASE 1.5: Qualifying Job Cards (--filter)")
+    logger.info("🚀 PHASE 1.5: Qualifying & Scoring Job Cards (--filter via Gemini)")
     logger.info("=" * 70)
 
     conn.row_factory = sqlite3.Row
@@ -269,7 +258,7 @@ def run_filter_phase(client: OpenAI, conn: sqlite3.Connection) -> None:
         logger.info("No jobs to process (status='card_fetched'). Exiting.")
         return
 
-    logger.info("Found %d card(s) to evaluate.", len(rows))
+    logger.info("Found %d card(s) to evaluate using model '%s'.", len(rows), MODEL)
 
     approved = 0
     rejected = 0
@@ -291,8 +280,8 @@ def run_filter_phase(client: OpenAI, conn: sqlite3.Connection) -> None:
             )
 
             user_prompt = f"Employer Name: {employer}\nJob Title: {title}"
-            evaluation = _call_llm(
-                client, FILTER_SYSTEM_PROMPT, user_prompt, CardEvaluation, job_id
+            evaluation = _call_gemini(
+                client, FILTER_SYSTEM_PROMPT, user_prompt, LeadLiquidity, job_id
             )
 
             if evaluation is not None:
@@ -300,17 +289,36 @@ def run_filter_phase(client: OpenAI, conn: sqlite3.Connection) -> None:
                     "card_approved" if evaluation.is_approved else "card_rejected"
                 )
                 conn.execute(
-                    "UPDATE jobs SET status = ? WHERE job_id = ?",
-                    (new_status, job_id),
+                    """
+                    UPDATE jobs
+                    SET status          = ?,
+                        liquidity_score = ?,
+                        reasoning       = ?
+                    WHERE job_id = ?
+                    """,
+                    (
+                        new_status,
+                        evaluation.liquidity_score,
+                        evaluation.reasoning,
+                        job_id,
+                    ),
                 )
                 conn.commit()
 
                 if evaluation.is_approved:
                     approved += 1
-                    logger.info("  ✅ Approved -> status='card_approved' | Reason: %s", evaluation.reasoning)
+                    logger.info(
+                        "  ✅ Approved -> status='card_approved' | Score: %d/10 | Reason: %s",
+                        evaluation.liquidity_score,
+                        evaluation.reasoning,
+                    )
                 else:
                     rejected += 1
-                    logger.info("  🚫 Rejected -> status='card_rejected' | Reason: %s", evaluation.reasoning)
+                    logger.info(
+                        "  🚫 Rejected -> status='card_rejected' | Score: %d/10 | Reason: %s",
+                        evaluation.liquidity_score,
+                        evaluation.reasoning,
+                    )
             else:
                 errors += 1
                 conn.execute(
@@ -318,13 +326,15 @@ def run_filter_phase(client: OpenAI, conn: sqlite3.Connection) -> None:
                     (job_id,),
                 )
                 conn.commit()
-                logger.warning("  ⚠ LLM failure -> status='llm_error'")
+                logger.warning("  ⚠ Gemini failure -> status='llm_error'")
 
             if i < len(rows):
                 time.sleep(REQUEST_DELAY)
 
     except KeyboardInterrupt:
-        logger.warning("\n🛑 Interrupted by user (Ctrl+C) during Phase 1.5! Progress saved.")
+        logger.warning(
+            "\n🛑 Interrupted by user (Ctrl+C) during Phase 1.5! Progress saved."
+        )
     finally:
         logger.info("-" * 70)
         logger.info(
@@ -343,14 +353,14 @@ def run_filter_phase(client: OpenAI, conn: sqlite3.Connection) -> None:
 # ---------------------------------------------------------------------------
 
 
-def run_extract_phase(client: OpenAI, conn: sqlite3.Connection) -> None:
+def run_extract_phase(client: genai.Client, conn: sqlite3.Connection) -> None:
     """
     Phase 3 (--extract):
-    Queries jobs with status='desc_fetched', extracts pain point & icebreaker,
+    Queries jobs with status='desc_fetched', extracts pain point & icebreaker via Gemini,
     and updates status to 'processed'.
     """
     logger.info("=" * 70)
-    logger.info("🚀 PHASE 3: Extracting Pain Points & Icebreakers (--extract)")
+    logger.info("🚀 PHASE 3: Extracting Pain Points & Icebreakers (--extract via Gemini)")
     logger.info("=" * 70)
 
     conn.row_factory = sqlite3.Row
@@ -369,7 +379,7 @@ def run_extract_phase(client: OpenAI, conn: sqlite3.Connection) -> None:
         logger.info("No jobs to process (status='desc_fetched'). Exiting.")
         return
 
-    logger.info("Found %d job description(s) to process.", len(rows))
+    logger.info("Found %d job description(s) to process using model '%s'.", len(rows), MODEL)
 
     processed = 0
     errors = 0
@@ -400,8 +410,10 @@ def run_extract_phase(client: OpenAI, conn: sqlite3.Connection) -> None:
                 errors += 1
                 continue
 
-            user_prompt = f"Employer Name: {employer}\nJob Title: {title}\nJob Description:\n{desc}"
-            lead = _call_llm(
+            user_prompt = (
+                f"Employer Name: {employer}\nJob Title: {title}\nJob Description:\n{desc}"
+            )
+            lead = _call_gemini(
                 client, EXTRACT_SYSTEM_PROMPT, user_prompt, ExtractedLead, job_id
             )
 
@@ -430,13 +442,15 @@ def run_extract_phase(client: OpenAI, conn: sqlite3.Connection) -> None:
                     (job_id,),
                 )
                 conn.commit()
-                logger.warning("  ⚠ LLM failure -> status='llm_error'")
+                logger.warning("  ⚠ Gemini failure -> status='llm_error'")
 
             if i < len(rows):
                 time.sleep(REQUEST_DELAY)
 
     except KeyboardInterrupt:
-        logger.warning("\n🛑 Interrupted by user (Ctrl+C) during Phase 3! Progress saved.")
+        logger.warning(
+            "\n🛑 Interrupted by user (Ctrl+C) during Phase 3! Progress saved."
+        )
     finally:
         logger.info("-" * 70)
         logger.info(
@@ -455,13 +469,13 @@ def run_extract_phase(client: OpenAI, conn: sqlite3.Connection) -> None:
 def main() -> None:
     """Main CLI entry point using argparse."""
     parser = argparse.ArgumentParser(
-        description="LLM Processor — Dual-mode AI engine for B2B lead generation pipeline."
+        description="LLM Processor — Dual-mode AI engine for B2B lead generation pipeline using Google Gemini."
     )
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument(
         "--filter",
         action="store_true",
-        help="Run Phase 1.5: Qualify basic job cards (status 'card_fetched' -> 'card_approved' or 'card_rejected').",
+        help="Run Phase 1.5: Qualify & score basic job cards (status 'card_fetched' -> 'card_approved' or 'card_rejected').",
     )
     group.add_argument(
         "--extract",

@@ -1,8 +1,8 @@
 # Dev Log — Signal-Based Outbound System (`indeed_pars`)
 
 > **Проект:** Автоматизированный B2B-конвейер лидогенерации и квалификации через Indeed, ScraperAPI и OpenAI  
-> **Текущая версия:** v3.5 (Robust Company Name Extraction)  
-> **Дата обновления:** 2026-07-20  
+> **Текущая версия:** v3.6 (Gemini Lead Scoring & Markdown Descriptions)  
+> **Дата обновления:** 2026-07-21  
 
 ---
 
@@ -58,6 +58,10 @@
 - **Pydantic модель:** `ExtractedLead(pain_point: str, icebreaker: str)`
 - **Задача:** Анализ полного текста вакансии, выявление конкретной операционной боли (ручной ввод, legacy-системы, сверки) и создание неформального 1-строчного айсбрекера на английском (до 15 слов, без банальных приветствий) для холодного письма.
 - **Выходной статус:** `status = 'processed'` (при сбоях API/валидации — `status = 'llm_error'`).
+
+### 2.3 Gemini Lead Scoring & Markdown Descriptions (v3.6)
+- **Phase 1.5 (`llm_processor.py --filter` via Google Gemini SDK):** Переход на официальный SDK `google-genai` и модель `gemini-1.5-flash` с использованием Pydantic Structured Outputs (`LeadLiquidity`). Рассчитывает `liquidity_score` (от 0 до 10) по должности и работодателю (8-10 для логистики, производства, AS400; 5-7 для обычного B2B; 0-4 для B2C/госсектора/гигантов). Одобряет лиды со счётом >= 7 (`card_approved`). Добавлены колонки `liquidity_score` и `reasoning` в БД.
+- **Phase 2 (`signal_ingestor.py --phase2`):** Обновлена функция `_fetch_job_description` с добавлением конвертации HTML-контейнера описания в чистый Markdown через `markdownify` (`heading_style="ATX"`). Внедрена функция `fetch_descriptions_for_approved`, загружающая описания по VJK Trick только для записей `status = 'card_approved'` с мгновенным потоковым обновлением (`UPDATE jobs SET description = ?, status = 'desc_fetched'`) и защитой при `Ctrl+C`.
 
 ### 2.2 Устойчивость к Rate Limit
 Реализован механизм экспоненциальной задержки с повторными попытками: `2^attempt` секунд при получении ошибки `RateLimitError` (до 3 попыток).
@@ -183,3 +187,4 @@ sqlite3 leads.db "SELECT employer_name, job_title, pain_point, icebreaker FROM j
 | 2026-07-20 | **v3.3: Two-Stage Decoupled Pipeline & State Machine** — Разделение сбора данных на `--phase1` (`ingest_cards_only`) и `--phase2` (`fetch_descriptions_for_approved`) для асинхронной интеграции с внешними AI-скриптами через SQLite. Внедрён Anti-Enterprise Regex фильтр (`hospital`, `health`, `gov`, `spacex`, `amazon`, `school`, `university`, `police`, `county`, `state of`), отклоняющий B2C/госструктуры со статусом `junk_b2c` (валидные получают `card_fetched`, одобренные LLM `card_approved` → `desc_fetched`). Реализована потоковая запись (streaming inserts) с безопасным завершением по Ctrl+C (`try...except KeyboardInterrupt`). |
 | 2026-07-20 | **v3.4: Dual-Mode AI Engine (`llm_processor.py`)** — Рефакторинг AI-модуля для работы в двух режимах через CLI-флаги (State Machine): `--filter` (Phase 1.5: Pydantic-валидация `CardEvaluation`, перевод `card_fetched` → `card_approved` / `card_rejected` для экономии ScraperAPI-кредитов) и `--extract` (Phase 3: извлечение болей и генерация 1-строчных B2B-айсбрекеров через `ExtractedLead`, перевод `desc_fetched` → `processed`). Сохранена потоковая SQLite-запись с экспоненциальной задержкой при Rate Limits. |
 | 2026-07-20 | **v3.5: Robust Company Name Extraction** — Переход от хрупких селекторов по классам к структурным и атрибутным фоллбекам в `_parse_card` (Robust Fallback Chain: `data-testid="company-name"`, соседние элементы после `h2`, ссылки `/cmp/`, дочерние элементы `company_location`). Внедрена строгая валидация (Strict Validation): карточки с пустым `employer_name` отбрасываются до записи в БД (`return None`). |
+| 2026-07-21 | **v3.6: Gemini Lead Scoring & Markdown Descriptions** — Рефакторинг `llm_processor.py` под официальный SDK `google-genai` (`gemini-1.5-flash`) и Structured Outputs (`LeadLiquidity`: расчёт `liquidity_score` 0-10, `reasoning`, перевод `card_fetched` → `card_approved` при счёте >= 7). В `signal_ingestor.py` обновлён `_fetch_job_description` с конвертацией HTML в Markdown (`markdownify`) и реализован `fetch_descriptions_for_approved` для Фазы 2 с потоковой записью в БД. |

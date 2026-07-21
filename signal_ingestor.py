@@ -17,6 +17,7 @@ import time
 from dataclasses import dataclass
 from urllib.parse import quote_plus
 
+import markdownify
 import requests
 from bs4 import BeautifulSoup, Tag
 from dotenv import load_dotenv
@@ -405,9 +406,10 @@ def _parse_card(card: Tag) -> dict[str, str] | None:
     }
 
 
-def _fetch_job_description(job_id: str, query: str, api_key: str) -> str | None:
+def _fetch_job_description(job_id: str, query: str, api_key: str, render_js: bool = True) -> str | None:
     """
-    Загружает описание вакансии через ScraperAPI используя VJK Trick.
+    Загружает описание вакансии через ScraperAPI используя VJK Trick
+    и конвертирует HTML-контейнер описания в Markdown.
 
     Вместо прямого запроса к /viewjob (который Cloudflare блокирует с HTTP 500),
     запрашиваем стандартную страницу поисковой выдачи с параметром &vjk={job_id}.
@@ -418,9 +420,10 @@ def _fetch_job_description(job_id: str, query: str, api_key: str) -> str | None:
         job_id: Уникальный идентификатор вакансии (data-jk).
         query: Исходный поисковый запрос (для формирования URL выдачи).
         api_key: Ключ ScraperAPI.
+        render_js: Использовать ли клиентский рендеринг JS в ScraperAPI.
 
     Returns:
-        Текст описания, пустую строку если описание не найдено, или None при ошибке сети/API.
+        Очищенный Markdown-текст описания, пустую строку если описание не найдено, или None при ошибке сети/API.
     """
     encoded_query = quote_plus(query)
     target_url = f"{INDEED_BASE}/jobs?q={encoded_query}&vjk={job_id}"
@@ -428,7 +431,7 @@ def _fetch_job_description(job_id: str, query: str, api_key: str) -> str | None:
     _batch_pause()
     # VJK Trick: запрашиваем поисковую выдачу с JS-рендерингом.
     # Indeed откроет описание в правой панели, Cloudflare пропустит запрос.
-    soup = _fetch_via_scraper(target_url, api_key, render_js=True)
+    soup = _fetch_via_scraper(target_url, api_key, render_js=render_js)
 
     if not soup:
         return None  # Явный сигнал об ошибке сети/ScraperAPI
@@ -444,9 +447,9 @@ def _fetch_job_description(job_id: str, query: str, api_key: str) -> str | None:
 
     for desc_el in desc_selectors:
         if desc_el:
-            text = desc_el.get_text(separator="\n", strip=True)
-            if text:
-                return text
+            md_text = markdownify.markdownify(str(desc_el), heading_style="ATX").strip()
+            if md_text:
+                return md_text
 
     logger.warning("Не удалось найти описание для job_id=%s через VJK. (Возможно, изменилась вёрстка)", job_id)
     return ""
@@ -674,13 +677,15 @@ def ingest_cards_only(api_key: str, conn: sqlite3.Connection) -> None:
 
 def fetch_descriptions_for_approved(api_key: str, conn: sqlite3.Connection) -> None:
     """
-    Phase 2: Загрузка тяжелых HTML-описаний только для одобренных карточек.
+    Phase 2: Загрузка тяжелых HTML-описаний только для одобренных карточек
+    и конвертация в Markdown.
 
     Логика:
-    - Выбираем из БД записи со status = 'card_approved' (одобренные внешним LLM-скриптом).
-    - Оборачиваем цикл в try...except KeyboardInterrupt для корректного выхода по Ctrl+C.
+    - Выбираем из БД записи со status = 'card_approved' (SELECT job_id, query FROM jobs WHERE status = 'card_approved').
+    - Оборачиваем цикл в try...except KeyboardInterrupt для корректного закрытия и сохранения прогресса по Ctrl+C.
     - Вызываем _fetch_job_description с VJK Trick и render_js=True.
-    - Мгновенно обновляем запись в БД со status = 'desc_fetched' и делаем conn.commit().
+    - Streaming DB Update: сразу выполняем UPDATE jobs SET description = ?, status = 'desc_fetched' WHERE job_id = ?.
+    - Вызываем conn.commit() после каждого успешного обновления.
     """
     logger.info("=" * 70)
     logger.info("🚀 ЗАПУСК ФАЗЫ 2: Загрузка описаний для одобренных карточек (--phase2)")
@@ -689,7 +694,7 @@ def fetch_descriptions_for_approved(api_key: str, conn: sqlite3.Connection) -> N
     conn.row_factory = sqlite3.Row
     cursor = conn.execute(
         """
-        SELECT job_id, query, employer_name, job_title
+        SELECT job_id, query
         FROM jobs
         WHERE status = 'card_approved'
         ORDER BY ingested_at ASC
@@ -710,16 +715,14 @@ def fetch_descriptions_for_approved(api_key: str, conn: sqlite3.Connection) -> N
     try:
         for i, row in enumerate(rows, start=1):
             job_id = row["job_id"]
-            query = row["query"] or ""
-            employer = row["employer_name"]
-            title = row["job_title"]
+            query = row.get("query") or ""
 
             logger.info(
-                "[%d/%d] Загрузка описания VJK для %s — %s (job_id=%s)",
-                i, len(rows), employer, title, job_id
+                "[%d/%d] Загрузка описания VJK (render_js=True) для job_id=%s",
+                i, len(rows), job_id
             )
 
-            description = _fetch_job_description(job_id, query, api_key)
+            description = _fetch_job_description(job_id, query, api_key, render_js=True)
 
             if description is None:
                 errors += 1
@@ -737,7 +740,7 @@ def fetch_descriptions_for_approved(api_key: str, conn: sqlite3.Connection) -> N
             )
             conn.commit()
             processed += 1
-            logger.info("  ✅ Описание сохранено (status='desc_fetched'). Длина: %d симв.", len(description))
+            logger.info("  ✅ Описание (Markdown) сохранено -> status='desc_fetched'. Длина: %d симв.", len(description))
 
             if i < len(rows):
                 _batch_pause()
