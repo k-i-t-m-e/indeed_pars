@@ -1,6 +1,11 @@
 .env
+.venv/
+venv/
 leads.db
+*.db
 __pycache__/
 *.pyc
 .idea/
+.vscode/
 .directory
+valid_approved_leads.md
